@@ -4,7 +4,7 @@
 อัปเดตล่าสุด: 2026-12-30
 อ้างอิง: [requirement](../requirements/rocker-v1.md) REQ-006, 007, 008, 010, 011, 025 และ AC-018-3, [design M1](rocker-m1.md), [ADR-0004](../adr/0004-container-network.md)
 
-ความคืบหน้า (2026-12-30): เขียนโค้ดครบทุกส่วน test ที่ไม่ใช้ root และ `tests/live_network.rs` ผ่านทั้งบน kali-linux และ Ubuntu-24.04 เหลือรัน root test ของ `m2a_root` และ `network_root` แล้วจึงปิด M2a
+ความคืบหน้า (2026-12-30): เขียนโค้ดครบทุกส่วน test ที่ไม่ใช้ root และ `tests/live_network.rs` ผ่านทั้งบน kali-linux และ Ubuntu-24.04 root test ของ `3ec701c` ใน CI ผ่าน `m1_root` 40/40, `m2a_root` 35/35 และ `network_root` 15/16 ข้อที่ล้มเหลวเกิดจากชื่อ container ใน test สั้นเกินไปและแก้แล้ว เหลือยืนยันข้อนั้นใน CI, รัน `live_network` ด้วย root และตรวจด้วยมือบน WSL แล้วจึงปิด M2a
 
 ## ภาพรวม
 

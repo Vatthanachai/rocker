@@ -46,7 +46,7 @@ $CARGO_TARGET_DIR/debug/rocker --help
 | `rocker build -t app:1 -f other/Dockerfile --build-arg V=2 .` | ใช้ Dockerfile อื่นและกำหนดค่า `ARG` |
 | `rocker inspect app:1` | ดูข้อมูลของ image หรือ container เป็น JSON |
 
-- root test ของ build ผ่านใน GitHub Actions ก่อนเพิ่ม network ยังไม่ได้ลองด้วยมือ
+- root test ของ build ผ่านใน GitHub Actions ยังไม่ได้ลองด้วยมือ
 - ยังไม่รองรับ: หลาย stage, `FROM scratch`, `ADD`, `ONBUILD`, heredoc และ `RUN --mount` rocker แจ้งทุกจุดพร้อมเลขบรรทัดก่อนเริ่ม build
 - ยังไม่มี cache ทุกขั้นทำใหม่ทุกครั้ง
 - `HEALTHCHECK` และ `VOLUME` ถูกบันทึกลง image แต่ยังไม่มีผลตอนรัน
@@ -90,7 +90,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 - หนึ่งข้อใช้อินเทอร์เน็ต
 - ผลที่คาด: ผ่าน 40 ข้อ ไม่มีข้อที่ล้มเหลว ผ่านทั้งบน kali-linux และ Ubuntu-24.04 เมื่อ 2026-12-30
 
-Test ของ build (35 ข้อ) และ network (16 ข้อ) ที่ต้องใช้ root ทำงานในโฟลเดอร์ชั่วคราวแบบเดียวกันและไม่ใช้อินเทอร์เน็ต test ของ network ยังไม่ได้รันด้วย root
+Test ของ build (35 ข้อ) และ network (16 ข้อ) ที่ต้องใช้ root ทำงานในโฟลเดอร์ชั่วคราวแบบเดียวกันและไม่ใช้อินเทอร์เน็ต ผ่านใน GitHub Actions แล้ว ยกเว้น `nothing_on_the_host_changes` ที่แก้ test แล้วรอผลรอบใหม่
 
 ```bash
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m2a_root --test network_root -- --ignored

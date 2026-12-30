@@ -35,12 +35,12 @@ fn nothing_on_the_host_changes() {
     let address = server.address.to_string();
     let before = host_network();
     let script = format!("rocker-net get {address} 1000 && echo running && sleep 60");
-    let args = ["run", "--name", "a", &image, "sh", "-c", &script];
+    let args = ["run", "--name", "web", &image, "sh", "-c", &script];
     let mut container = rocker.start(&args);
     assert_eq!(container.line(), "got 1000");
     assert_eq!(container.line(), "running");
     assert_eq!(host_network(), before);
-    rocker.rocker(&["rm", "-f", "a"]).ok();
+    rocker.rocker(&["rm", "-f", "web"]).ok();
     assert_eq!(host_network(), before);
 }
 
