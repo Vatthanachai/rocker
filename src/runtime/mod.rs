@@ -15,10 +15,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use cgroup::{kill_container, remove_cgroup};
 pub use channel::StartFailure;
 pub use init::main as init_main;
 pub use preflight::{Host, HostError};
-pub use supervisor::{Running, Supervisor};
+pub use supervisor::{Prepared, Running, Supervisor};
 
 use crate::Privilege;
 

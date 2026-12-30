@@ -193,6 +193,15 @@ impl StoreLock<'_> {
         Ok(containers)
     }
 
+    /// Reads one container.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the container does not exist or is damaged.
+    pub fn container(&self, id: &str) -> Result<Container, StoreError> {
+        read_container(&self.containers_dir().join(id), id)
+    }
+
     /// Creates a container. The caller has checked that the name is free and
     /// that the image exists, using this same lock.
     ///

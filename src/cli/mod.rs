@@ -15,7 +15,7 @@ use crate::engine::{self, Overrides, PullEvent, RunEvent, RunOptions};
 use crate::reference::Reference;
 use crate::registry::Client;
 use crate::runtime::{self, Host, RuntimeError, StartFailure};
-use crate::store::Store;
+use crate::store::{Container, Store};
 
 /// Where rocker keeps its data unless `ROCKER_ROOT` says otherwise.
 const DEFAULT_ROOT: &str = "/var/lib/rocker";
@@ -38,6 +38,21 @@ enum Command {
     },
     /// Create a container and run a command in it
     Run(RunArgs),
+    /// List containers
+    Ps {
+        /// Also show containers that are not running
+        #[arg(short, long)]
+        all: bool,
+    },
+    /// Remove one or more containers
+    Rm {
+        /// Kill the container if it is running
+        #[arg(short, long)]
+        force: bool,
+        /// Name or ID
+        #[arg(required = true, value_name = "CONTAINER")]
+        containers: Vec<String>,
+    },
     /// List images
     Images,
     /// Remove one or more images
@@ -175,6 +190,24 @@ fn execute(command: Command, privilege: Privilege) -> Result<ExitCode, Error> {
             )?;
             return Ok(ExitCode::from(code));
         }
+        Command::Ps { all } => {
+            let containers = engine::list_containers(&open_store()?, all)?;
+            for (id, error) in &containers.damaged {
+                print(writeln!(
+                    io::stderr(),
+                    "rocker: warning: container {id}: {error}"
+                ));
+            }
+            print(output::print_table(&container_table(&containers.readable)));
+        }
+        Command::Rm { force, containers } => {
+            let store = open_store()?;
+            return Ok(for_each(&containers, |container| {
+                engine::remove_container(&store, container, force)?;
+                print(writeln!(io::stdout(), "{container}"));
+                Ok(())
+            }));
+        }
         Command::Images => {
             let rows = engine::list_images(&open_store()?)?;
             print(output::print_table(&image_table(&rows)));
@@ -212,6 +245,32 @@ fn for_each(arguments: &[String], mut action: impl FnMut(&str) -> Result<(), Err
 /// reason to fail.
 fn print(result: io::Result<()>) {
     let _ = result;
+}
+
+fn container_table(containers: &[Container]) -> Vec<[String; 6]> {
+    let now = jiff::Timestamp::now();
+    let header = [
+        "CONTAINER ID",
+        "IMAGE",
+        "COMMAND",
+        "CREATED",
+        "STATUS",
+        "NAMES",
+    ]
+    .map(str::to_owned);
+    std::iter::once(header)
+        .chain(containers.iter().map(|container| {
+            let config = &container.config;
+            [
+                config.short_id().to_owned(),
+                config.image.clone(),
+                output::command(&config.argv),
+                output::age(config.created_at, now),
+                output::status(&container.state, now),
+                config.name.clone(),
+            ]
+        }))
+        .collect()
 }
 
 fn image_table(rows: &[engine::ImageRow]) -> Vec<[String; 5]> {

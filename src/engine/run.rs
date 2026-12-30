@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 
+use super::containers::recover;
 use super::images::find_image;
 use super::names;
 use super::pull::{PullEvent, pull};
 use super::settings::{self, Overrides};
+use crate::Privilege;
 use crate::error::Error;
 use crate::reference::Reference;
 use crate::registry::Client;
@@ -63,7 +65,7 @@ pub fn run(
             Err(Error::ImageNotFound(_)) if !pulled => {}
             Err(error) => return Err(error),
             Ok((image, _)) => {
-                let config = configure(&lock, image, options)?;
+                let config = configure(&lock, store.privilege(), image, options)?;
                 // From here on a signal must not end this process, because
                 // nobody else would tidy up.
                 let supervisor = Supervisor::new()?;
@@ -102,10 +104,11 @@ pub fn run(
 
 fn configure(
     lock: &StoreLock<'_>,
+    privilege: Privilege,
     image: crate::store::Image,
     options: &RunOptions,
 ) -> Result<ContainerConfig, Error> {
-    let containers = lock.containers()?;
+    let containers = recover(lock, privilege)?;
     let taken: HashSet<&str> = containers
         .readable
         .iter()
@@ -167,13 +170,22 @@ fn supervise(
         user: config.user.clone(),
         stdin: config.stdin,
     };
-    let mut running = supervisor.start(&config.id, &spec)?;
+    let prepared = supervisor.prepare(&config.id, &spec)?;
     let mut state = ContainerState {
         status: Status::Running,
         started_at: Some(jiff::Timestamp::now()),
         ..ContainerState::created()
     };
+    // Before the command can do anything, so that a container that has run never
+    // looks as if it had not.
     container.write_state(&state)?;
+    let mut running = match prepared.start() {
+        Ok(running) => running,
+        Err(error) => {
+            container.write_state(&ContainerState::created())?;
+            return Err(error.into());
+        }
+    };
     let result = running.wait();
     state = ContainerState {
         status: Status::Exited,

@@ -265,3 +265,47 @@ fn twenty_containers_leave_nothing_behind() {
     }
     assert_eq!(resources(), before);
 }
+
+/// AC-003-4
+#[test]
+#[ignore = "requires root"]
+fn a_running_container_can_be_removed_by_force() {
+    let rocker = Rocker::new(Privilege::Root);
+    let image = rocker.tools();
+    let script = "trap '' INT TERM HUP; echo ready; while :; do sleep 60; done";
+    for args in [&["--name", "victim"][..], &["--name", "victim", "--rm"]] {
+        let command = [&["run"], args, &[&image, "sh", "-c", script]].concat();
+        let mut started = rocker.start(&command);
+        started.line();
+        let cgroup = Path::new("/sys/fs/cgroup/rocker").join(&rocker.containers()[0]);
+        assert_eq!(rocker.rocker(&["rm", "victim"]).code, Some(1));
+        assert!(started.is_running());
+        rocker.rocker(&["rm", "-f", "victim"]).ok();
+        assert_eq!(started.wait(Duration::from_secs(5)), Some(137));
+        assert!(rocker.containers().is_empty());
+        assert!(!cgroup.exists());
+    }
+}
+
+/// Killing a supervisor leaves its cgroup, which the next command removes
+/// together with everything that still runs in it.
+#[test]
+#[ignore = "requires root"]
+fn leftover_cgroups_are_removed() {
+    let rocker = Rocker::new(Privilege::Root);
+    let image = rocker.tools();
+    let mut started = rocker.start(&["run", &image, "sh", "-c", "echo ready; sleep 60"]);
+    started.line();
+    let cgroup = Path::new("/sys/fs/cgroup/rocker").join(&rocker.containers()[0]);
+    started.signal(rustix::process::Signal::KILL);
+    started.wait(Duration::from_secs(5));
+    assert!(cgroup.exists());
+    // Stands for a process that did not end with the supervisor.
+    let mut survivor = Command::new("sleep").arg("20").spawn().unwrap();
+    fs::write(cgroup.join("cgroup.procs"), survivor.id().to_string()).unwrap();
+    let all = rocker.rocker(&["ps", "-a"]).ok();
+    let ended = survivor.wait().unwrap();
+    assert!(all.contains("Exited (255)"), "{all}");
+    assert!(!cgroup.exists());
+    assert!(!ended.success());
+}

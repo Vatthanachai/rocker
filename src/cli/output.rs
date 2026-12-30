@@ -2,6 +2,8 @@
 
 use std::io::{self, Write};
 
+use crate::store::{ContainerState, Status};
+
 /// Prints rows with aligned columns. The first row is the header.
 pub(super) fn print_table<const N: usize>(rows: &[[String; N]]) -> io::Result<()> {
     let mut out = io::stdout().lock();
@@ -54,6 +56,39 @@ pub(super) fn size(bytes: u64) -> String {
     format!("{text}{}", UNITS[unit])
 }
 
+/// Start of a command in quotes. Control characters are escaped, because they
+/// could change the terminal.
+pub(super) fn command(argv: &[String]) -> String {
+    const LONGEST: usize = 20;
+    let full = argv.join(" ").escape_debug().to_string();
+    if full.chars().count() <= LONGEST {
+        return format!("\"{full}\"");
+    }
+    let start: String = full.chars().take(LONGEST - 1).collect();
+    format!("\"{start}…\"")
+}
+
+/// State of a container, for example `Exited (3) 2 minutes ago`.
+pub(super) fn status(state: &ContainerState, now: jiff::Timestamp) -> String {
+    match state.status {
+        Status::Created => "Created".to_owned(),
+        Status::Running => match state.started_at {
+            Some(started) => format!("Up {}", duration(started, now)),
+            None => "Up".to_owned(),
+        },
+        Status::Exited => {
+            let mut text = "Exited".to_owned();
+            if let Some(code) = state.exit_code {
+                text += &format!(" ({code})");
+            }
+            if let Some(finished) = state.finished_at {
+                text += &format!(" {}", age(finished, now));
+            }
+            text
+        }
+    }
+}
+
 /// How long ago something happened, for example `3 minutes ago`.
 pub(super) fn age(then: jiff::Timestamp, now: jiff::Timestamp) -> String {
     format!("{} ago", duration(then, now))
@@ -104,6 +139,39 @@ mod tests {
         ] {
             assert_eq!(size(bytes), text);
         }
+    }
+
+    #[test]
+    fn commands_are_short_and_harmless() {
+        let command = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+            super::command(&argv)
+        };
+        assert_eq!(command(&["sh", "-c", "exit 3"]), "\"sh -c exit 3\"");
+        assert_eq!(
+            command(&["12345678901234567890"]),
+            "\"12345678901234567890\""
+        );
+        assert_eq!(
+            command(&["123456789012345678901"]),
+            "\"1234567890123456789…\""
+        );
+        assert_eq!(command(&["\x1b[2J\n"]), "\"\\u{1b}[2J\\n\"");
+    }
+
+    #[test]
+    fn states_read_like_docker() {
+        let now: jiff::Timestamp = "2026-12-30T12:00:00Z".parse().unwrap();
+        let then = Some("2026-12-30T11:58:00Z".parse().unwrap());
+        let mut state = ContainerState::created();
+        assert_eq!(status(&state, now), "Created");
+        state.status = Status::Running;
+        state.started_at = then;
+        assert_eq!(status(&state, now), "Up 2 minutes");
+        state.status = Status::Exited;
+        state.finished_at = then;
+        state.exit_code = Some(3);
+        assert_eq!(status(&state, now), "Exited (3) 2 minutes ago");
     }
 
     #[test]

@@ -35,6 +35,15 @@ pub enum Error {
     /// Removing an image by ID would remove more than one name.
     #[error("cannot remove image {image}: it has several names, remove them one by one: {names}")]
     ImageHasSeveralNames { image: String, names: String },
+    /// No container has this name or ID.
+    #[error("no such container: {0}")]
+    ContainerNotFound(String),
+    /// The container cannot be removed while it is running.
+    #[error("cannot remove container {0}: it is running, stop it first or use -f")]
+    ContainerRunning(String),
+    /// The supervisor of the container did not react.
+    #[error("container {0} was killed, but the rocker process that started it does not end")]
+    ContainerNotStopped(String),
     /// The container name has characters that are not allowed.
     #[error(
         "invalid container name {0:?}: use at least two letters, digits, '_', '.' or '-', \

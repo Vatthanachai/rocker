@@ -1,3 +1,5 @@
+use super::containers::recover;
+use crate::Privilege;
 use crate::digest::Digest;
 use crate::error::Error;
 use crate::reference::{Reference, Version};
@@ -68,19 +70,23 @@ pub struct RemovedImage {
 /// ID while it has several names.
 pub fn remove_image(store: &Store, input: &str) -> Result<RemovedImage, Error> {
     let lock = store.lock()?;
-    let (removed, trash) = remove(&lock, input)?;
+    let (removed, trash) = remove(&lock, store.privilege(), input)?;
     // Deleting many files takes time that others should not wait for.
     drop(lock);
     drop(trash);
     Ok(removed)
 }
 
-fn remove(lock: &StoreLock<'_>, input: &str) -> Result<(RemovedImage, Option<Trash>), Error> {
+fn remove(
+    lock: &StoreLock<'_>,
+    privilege: Privilege,
+    input: &str,
+) -> Result<(RemovedImage, Option<Trash>), Error> {
     let (image, name) = find_image(lock, input)?;
-    let containers = lock.containers()?;
-    if let Some(damaged) = containers.damaged.into_iter().next() {
+    let containers = recover(lock, privilege)?;
+    if let Some((_, error)) = containers.damaged.into_iter().next() {
         // It may use this image.
-        return Err(damaged.error.into());
+        return Err(error);
     }
     let users: Vec<String> = containers
         .readable

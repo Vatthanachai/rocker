@@ -15,7 +15,7 @@ use rustix::pipe::PipeFlags;
 use rustix::process::{Signal, WaitId, WaitIdOptions};
 
 use super::cgroup::Cgroup;
-use super::channel::{self, Answer, StartFailure};
+use super::channel::{self, Answer, StartFailure, SupervisorChannel};
 use super::{Context, INIT_COMMAND, InitSpec, RuntimeError};
 use crate::Privilege;
 use crate::sys::{self, SignalFd};
@@ -81,15 +81,15 @@ impl Supervisor {
         })
     }
 
-    /// Starts a container and returns when its command is running. Has to be
-    /// called from the main thread, because the container ends together with the
-    /// calling thread.
+    /// Creates the processes and file systems of a container, up to the point
+    /// where only its command is missing. Has to be called from the main thread,
+    /// because the container ends together with the calling thread.
     ///
     /// # Errors
     ///
-    /// Fails if the container could not be started. Nothing is left running
+    /// Fails if the container could not be prepared. Nothing is left running
     /// then.
-    pub fn start(&self, id: &str, spec: &InitSpec) -> Result<Running<'_>, RuntimeError> {
+    pub fn prepare(&self, id: &str, spec: &InitSpec) -> Result<Prepared<'_>, RuntimeError> {
         let cgroup = match spec.privilege {
             Privilege::Root => Some(Cgroup::create(id)?),
             Privilege::Unprivileged => None,
@@ -146,8 +146,39 @@ impl Supervisor {
                 });
             }
         }
-        let _ = channel.send_go();
-        if let Answer::Failed(error) = channel.answer().context("start the command")? {
+        Ok(Prepared {
+            supervisor: self,
+            process,
+            channel,
+            input,
+            output,
+            errors,
+        })
+    }
+}
+
+/// A container that waits for its command to be started. Dropping it ends the
+/// container.
+#[derive(Debug)]
+pub struct Prepared<'a> {
+    supervisor: &'a Supervisor,
+    process: Process,
+    channel: SupervisorChannel,
+    /// Our ends of the pipes of the container.
+    input: Option<OwnedFd>,
+    output: OwnedFd,
+    errors: OwnedFd,
+}
+
+impl<'a> Prepared<'a> {
+    /// Starts the command.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the command cannot be executed. Nothing is left running then.
+    pub fn start(mut self) -> Result<Running<'a>, RuntimeError> {
+        let _ = self.channel.send_go();
+        if let Answer::Failed(error) = self.channel.answer().context("start the command")? {
             return Err(RuntimeError::Start {
                 kind: error.kind,
                 message: error.message(),
@@ -155,14 +186,14 @@ impl Supervisor {
         }
 
         let (done, finished) = mpsc::channel();
-        if let Some(input) = input {
+        if let Some(input) = self.input {
             let source = clone(rustix::stdio::stdin())?;
             // Not waited for: it may be blocked until the user types something.
             thread::spawn(move || copy(source, input));
         }
         for (source, target) in [
-            (output, clone(rustix::stdio::stdout())?),
-            (errors, clone(rustix::stdio::stderr())?),
+            (self.output, clone(rustix::stdio::stdout())?),
+            (self.errors, clone(rustix::stdio::stderr())?),
         ] {
             let done: Sender<()> = done.clone();
             thread::spawn(move || {
@@ -171,8 +202,8 @@ impl Supervisor {
             });
         }
         Ok(Running {
-            supervisor: self,
-            process,
+            supervisor: self.supervisor,
+            process: self.process,
             output: finished,
         })
     }

@@ -30,6 +30,11 @@ macro_rules! test_scenarios {
             a_signal_reaches_the_command,
             a_hangup_ends_the_container,
             the_container_dies_with_its_supervisor,
+            containers_are_listed_and_removed,
+            shared_layers_survive_the_removal_of_an_image,
+            abandoned_containers_are_recovered,
+            a_killed_command_is_noticed,
+            a_damaged_container_can_be_removed,
             root_in_the_container_is_restricted,
             the_container_has_the_usual_mounts,
             symlinks_of_the_image_stay_inside,
@@ -344,14 +349,157 @@ pub fn the_container_dies_with_its_supervisor(rocker: &Rocker) {
     eventually("the command is gone", || !is_running(&marker));
 }
 
-/// Whether a process of the host has this argument on its own.
 pub fn is_running(argument: &str) -> bool {
-    fs::read_dir("/proc").unwrap().any(|entry| {
-        let command = fs::read(entry.unwrap().path().join("cmdline")).unwrap_or_default();
-        command
-            .split(|byte| *byte == 0)
-            .any(|part| part == argument.as_bytes())
+    pid_of(argument).is_some()
+}
+
+/// Process of the host whose program is `sleep` with this argument.
+fn pid_of(argument: &str) -> Option<i32> {
+    let wanted = format!("sleep\0{argument}\0");
+    fs::read_dir("/proc").unwrap().find_map(|entry| {
+        let entry = entry.unwrap();
+        let command = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        (command == wanted.as_bytes()).then_some(pid)
     })
+}
+
+/// AC-003-2, AC-003-3, AC-003-7 and AC-004-4
+pub fn containers_are_listed_and_removed(rocker: &Rocker) {
+    for args in [&["ps"][..], &["ps", "-a"]] {
+        assert_eq!(rocker.rocker(args).ok().lines().count(), 1);
+    }
+    let image = rocker.tools();
+    rocker.rocker(&["run", "--name", "done", &image, "sh", "-c", "exit 3"]);
+    let id = rocker.containers()[0].clone();
+    let script = "echo ready; sleep 60; exit 0";
+    let mut started = rocker.start(&["run", "--name", "busy", &image, "sh", "-c", script]);
+    started.line();
+
+    let running = rocker.rocker(&["ps"]).ok();
+    assert_eq!(running.lines().count(), 2, "{running}");
+    assert!(
+        running.contains("busy") && running.contains(" Up "),
+        "{running}"
+    );
+    let all = rocker.rocker(&["ps", "-a"]).ok();
+    assert_eq!(all.lines().count(), 3, "{all}");
+    let row = all.lines().find(|line| line.ends_with("done")).unwrap();
+    assert!(row.starts_with(&id[..12]), "{row}");
+    assert!(
+        row.contains(&image) && row.contains("\"sh -c exit 3\""),
+        "{row}"
+    );
+    assert!(row.contains("Exited (3) "), "{row}");
+
+    // Running containers are protected.
+    let ran = rocker.rocker(&["rm", "busy"]);
+    assert_eq!(ran.code, Some(1));
+    assert!(ran.stderr.contains("busy"), "{ran:?}");
+    assert!(started.is_running());
+    let ran = rocker.rocker(&["rmi", &image]);
+    assert_eq!(ran.code, Some(1));
+    assert!(
+        ran.stderr.contains("busy") && ran.stderr.contains("done"),
+        "{ran:?}"
+    );
+
+    let ran = rocker.rocker(&["rm", "missing", &id[..6]]);
+    assert_eq!(ran.code, Some(1));
+    assert_eq!(ran.stderr, "rocker: no such container: missing\n");
+    assert_eq!(ran.stdout, format!("{}\n", &id[..6]));
+    let all = rocker.rocker(&["ps", "-a"]).ok();
+    assert!(!all.contains("done") && all.contains("busy"), "{all}");
+    assert!(list(&rocker.root().join("tmp")).is_empty());
+}
+
+/// AC-003-6
+pub fn shared_layers_survive_the_removal_of_an_image(rocker: &Rocker) {
+    let config = json!({"Env": ["PATH=/bin"]});
+    let own = |name: &str| Layer::new().file("own", name).finish();
+    let tools = super::container::tools_layer();
+    let first = rocker.image("first", config.clone(), &[tools.clone(), own("first")]);
+    let second = rocker.image("second", config, &[tools, own("second")]);
+    rocker.rocker(&["rmi", &first]).ok();
+    assert_eq!(list(&rocker.root().join("layers")).len(), 2);
+    let output = rocker.rocker(&["run", "--rm", &second, "cat", "/own"]).ok();
+    assert_eq!(output, "second");
+}
+
+/// AC-005-2 when the supervisor is killed, and what the next command finds
+/// after a restart, AC-005-3.
+pub fn abandoned_containers_are_recovered(rocker: &Rocker) {
+    let image = rocker.tools();
+    for args in [&["--name", "kept"][..], &["--name", "temporary", "--rm"]] {
+        let command = [
+            &["run"],
+            args,
+            &[&image, "sh", "-c", "echo ready; sleep 60"],
+        ]
+        .concat();
+        let mut started = rocker.start(&command);
+        started.line();
+        started.signal(Signal::KILL);
+        started.wait(Duration::from_secs(5));
+    }
+    assert_eq!(rocker.containers().len(), 2);
+    assert_eq!(rocker.rocker(&["ps"]).ok().lines().count(), 1);
+    let all = rocker.rocker(&["ps", "-a"]).ok();
+    assert!(
+        all.contains("kept") && all.contains("Exited (255)"),
+        "{all}"
+    );
+    assert!(!all.contains("temporary"), "{all}");
+    rocker.rocker(&["rm", "kept"]).ok();
+    assert!(rocker.containers().is_empty());
+}
+
+/// AC-005-2 when the main process is killed.
+pub fn a_killed_command_is_noticed(rocker: &Rocker) {
+    let image = rocker.tools();
+    let marker = format!("7{:07}", std::process::id());
+    let mut started = rocker.start(&["run", "--name", "victim", &image, "sleep", &marker]);
+    eventually("the command runs", || pid_of(&marker).is_some());
+    let pid = rustix::process::Pid::from_raw(pid_of(&marker).unwrap()).unwrap();
+    rustix::process::kill_process(pid, Signal::KILL).unwrap();
+    assert_eq!(started.wait(Duration::from_secs(5)), Some(137));
+    let all = rocker.rocker(&["ps", "-a"]).ok();
+    assert!(all.contains("Exited (137)"), "{all}");
+    rocker.rocker(&["rm", "victim"]).ok();
+}
+
+pub fn a_damaged_container_can_be_removed(rocker: &Rocker) {
+    let image = rocker.tools();
+    rocker
+        .rocker(&["run", "--name", "good", &image, "sh", "-c", ":"])
+        .ok();
+    rocker
+        .rocker(&["run", "--name", "bad", &image, "sh", "-c", ":"])
+        .ok();
+    let all = rocker.rocker(&["ps", "-a"]).ok();
+    let row = all.lines().find(|line| line.ends_with("bad")).unwrap();
+    let short = row.split(' ').next().unwrap();
+    let id = rocker
+        .containers()
+        .into_iter()
+        .find(|id| id.starts_with(short))
+        .unwrap();
+    let state = rocker
+        .root()
+        .join("containers")
+        .join(&id)
+        .join("state.json");
+    fs::write(state, "{").unwrap();
+
+    let ran = rocker.rocker(&["ps", "-a"]);
+    assert!(ran.stderr.contains(&id), "{ran:?}");
+    let output = ran.ok();
+    assert!(
+        output.contains("good") && !output.contains("bad"),
+        "{output}"
+    );
+    rocker.rocker(&["rm", short]).ok();
+    assert_eq!(rocker.containers().len(), 1);
 }
 
 /// AC-018-1, AC-018-2 and AC-018-6

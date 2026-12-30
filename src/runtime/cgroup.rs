@@ -66,6 +66,24 @@ impl Drop for Cgroup {
     }
 }
 
+/// Kills everything that runs in a container.
+///
+/// # Errors
+///
+/// Fails if the kernel refuses. A container that is not running is not an error.
+pub fn kill_container(id: &str) -> Result<(), RuntimeError> {
+    kill(&Path::new(PARENT).join(id))
+}
+
+/// Kills what is left of a container without a supervisor and removes its cgroup.
+///
+/// # Errors
+///
+/// Fails if the cgroup cannot be removed. It is not an error if there is none.
+pub fn remove_cgroup(id: &str) -> Result<(), RuntimeError> {
+    remove(&Path::new(PARENT).join(id))
+}
+
 fn kill(path: &Path) -> Result<(), RuntimeError> {
     match fs::write(path.join("cgroup.kill"), "1") {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
