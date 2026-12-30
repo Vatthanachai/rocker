@@ -49,6 +49,6 @@
 
 - session หลักเป็นผู้เปิดและปิด branch ส่วน agent ทำงานและ commit บน branch ที่เปิดไว้ หากพบว่าอยู่บน `develop` หรือ `main` ให้หยุดและรายงาน
 - ชื่อ branch เป็น kebab-case เช่น `m1-container-run`
-- ปิด branch เมื่อ `cargo fmt --check`, `cargo clippy` และ `cargo test` ผ่าน และเอกสารตรงกับโค้ดแล้ว
+- ปิด branch เมื่อ `cargo fmt --check`, `cargo clippy` และ `cargo test` ผ่าน, CI ของ branch ผ่านทุก job รวม root test และเอกสารตรงกับโค้ดแล้ว
 - release และ hotfix กระทบ `main` จึงเริ่มและปิดเมื่อผู้ใช้สั่งเท่านั้น
-- ห้าม push เว้นแต่ผู้ใช้สั่ง
+- session หลัก push branch `feature/` และ `bugfix/` ได้เองเพื่อให้ CI ตรวจ ส่วน `develop`, `main` และ tag push เมื่อผู้ใช้สั่งเท่านั้น agent ไม่ push เอง
