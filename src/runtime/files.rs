@@ -310,3 +310,100 @@ fn remove_existing(path: &Path) -> Result<()> {
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    /// A worker whose context is a directory next to a secret.
+    fn worker() -> (tempfile::TempDir, Worker) {
+        let base = tempfile::tempdir().unwrap();
+        fs::write(base.path().join("secret"), "secret").unwrap();
+        let context = base.path().join("context");
+        fs::create_dir_all(context.join("d")).unwrap();
+        fs::write(context.join("d/file"), "content").unwrap();
+        let worker = Worker {
+            uid: 0,
+            gid: 0,
+            privilege: Privilege::Unprivileged,
+            context: Some(File::open(&context).unwrap().into()),
+        };
+        (base, worker)
+    }
+
+    /// What was a file when the context was searched can be anything now.
+    #[test]
+    fn nothing_leads_out_of_the_context() {
+        let (base, worker) = worker();
+        let context = base.path().join("context");
+        symlink("../secret", context.join("link")).unwrap();
+        symlink(base.path().join("secret"), context.join("absolute")).unwrap();
+        symlink("d", context.join("inside")).unwrap();
+        symlink("..", context.join("up")).unwrap();
+        for path in [
+            "link",
+            "absolute",
+            "inside/file",
+            "up/secret",
+            "../secret",
+            "d/../../secret",
+            "/etc/passwd",
+        ] {
+            let result = worker.open(Path::new(path), OFlags::empty());
+            assert!(result.is_err(), "{path}");
+        }
+        assert!(worker.open(Path::new("d/file"), OFlags::empty()).is_ok());
+
+        let task = CopyTask {
+            context: PathBuf::new(),
+            sources: Vec::new(),
+            destination: String::new(),
+            into_directory: false,
+            owner: String::new(),
+            mode: None,
+        };
+        let target = base.path().join("target");
+        let copied = worker.copy_file(Path::new("link"), &target, &task);
+        assert!(copied.is_err());
+        assert!(!target.exists());
+        // Neither does it hang when a pipe is in place of the file.
+        rustix::fs::mknodat(
+            CWD,
+            context.join("pipe"),
+            rustix::fs::FileType::Fifo,
+            Mode::RUSR,
+            0,
+        )
+        .unwrap();
+        let copied = worker.copy_file(Path::new("pipe"), &target, &task);
+        assert!(copied.is_err());
+    }
+
+    /// The kernel gives up a lookup when anything is renamed at the same time.
+    #[test]
+    fn renames_elsewhere_do_not_disturb() {
+        let (base, worker) = worker();
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            for index in 0..2 {
+                let names = ["a", "b"].map(|name| base.path().join(format!("{name}{index}")));
+                let done = &done;
+                scope.spawn(move || {
+                    fs::create_dir(&names[0]).unwrap();
+                    while !done.load(Ordering::Relaxed) {
+                        fs::rename(&names[0], &names[1]).unwrap();
+                        fs::rename(&names[1], &names[0]).unwrap();
+                    }
+                });
+            }
+            let failed = (0..20_000)
+                .filter_map(|_| worker.open(Path::new("d/../d/file"), OFlags::empty()).err())
+                .next();
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(failed, None);
+        });
+    }
+}

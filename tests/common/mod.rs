@@ -1,6 +1,7 @@
 //! Helpers shared by the integration tests. Not every test uses all of them.
 #![allow(dead_code, unused_imports, unused_macros)]
 
+pub mod builds;
 pub mod container;
 pub mod layer;
 pub mod registry;

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::build::not_effective;
 use super::containers::recover;
 use super::images::find_image;
 use super::names;
@@ -7,6 +8,7 @@ use super::pull::{PullEvent, pull};
 use super::settings::{self, Overrides};
 use crate::Privilege;
 use crate::error::Error;
+use crate::image::RunDefaults;
 use crate::reference::Reference;
 use crate::registry::Client;
 use crate::runtime::{self, Host, InitSpec, StopPolicy, Supervisor};
@@ -36,6 +38,7 @@ pub enum RunEvent<'a> {
     /// The image is not on this machine and will be downloaded.
     ImageMissing(&'a str),
     Pull(PullEvent<'a>),
+    Warning(&'a str),
     /// The container has ended, but tidying up after it has failed.
     CleanupFailed(&'a Error),
 }
@@ -61,19 +64,24 @@ pub fn run(
     }
 
     let mut pulled = false;
-    let (supervisor, container, config) = loop {
+    let (supervisor, container, config, unused) = loop {
         let lock = store.lock()?;
         match find_image(&lock, &options.image) {
             // It could be removed again right after the pull.
             Err(Error::ImageNotFound(_)) if !pulled => {}
             Err(error) => return Err(error),
             Ok((image, _)) => {
-                let config = configure(&lock, store.privilege(), image, options)?;
+                let defaults = lock
+                    .image_config(&image.id)?
+                    .unwrap_or_default()
+                    .run_defaults();
+                let unused = defaults.without_effect();
+                let config = configure(&lock, store.privilege(), image, defaults, options)?;
                 // From here on a signal must not end this process, because
                 // nobody else would tidy up.
                 let supervisor = Supervisor::new(StopPolicy::Forward)?;
                 let container = lock.create_container(&config)?;
-                break (supervisor, container, config);
+                break (supervisor, container, config, unused);
             }
         }
         drop(lock);
@@ -92,6 +100,9 @@ pub fn run(
         pulled = true;
     };
 
+    for instruction in unused {
+        events(RunEvent::Warning(&not_effective(instruction)));
+    }
     let result = supervise(&supervisor, store, &container, &config, events);
     let end = match &result {
         _ if options.auto_remove => remove(store, container),
@@ -109,6 +120,7 @@ fn configure(
     lock: &StoreLock<'_>,
     privilege: Privilege,
     image: crate::store::Image,
+    defaults: RunDefaults,
     options: &RunOptions,
 ) -> Result<ContainerConfig, Error> {
     let containers = recover(lock, privilege)?;
@@ -127,10 +139,6 @@ fn configure(
 
     let id = new_id()?;
     let hostname = id[..12].to_owned();
-    let defaults = lock
-        .image_config(&image.id)?
-        .unwrap_or_default()
-        .run_defaults();
     let host_env = |name: &str| std::env::var(name).ok();
     let settings = settings::combine(
         defaults,

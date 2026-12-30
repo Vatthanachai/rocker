@@ -24,6 +24,7 @@ pub use files::{CopyEntry, CopySource, CopyTask, EntryKind, FileTask};
 pub use init::main as init_main;
 pub use mode::ModeChange;
 pub use preflight::{Host, HostError};
+pub use rootfs::MOUNTPOINTS;
 pub use supervisor::{Prepared, Running, StopPolicy, Supervisor, check_terminal};
 
 use crate::Privilege;

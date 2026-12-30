@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::Error;
 use crate::Privilege;
-use crate::engine::{self, Overrides, PullEvent, RunEvent, RunOptions};
+use crate::engine::{self, BuildEvent, BuildOptions, Overrides, PullEvent, RunEvent, RunOptions};
 use crate::reference::Reference;
 use crate::registry::Client;
 use crate::runtime::{self, Host, RuntimeError, StartFailure};
@@ -38,6 +38,8 @@ enum Command {
     },
     /// Create a container and run a command in it
     Run(RunArgs),
+    /// Build an image from a Dockerfile
+    Build(BuildArgs),
     /// List containers
     Ps {
         /// Also show containers that are not running
@@ -52,6 +54,12 @@ enum Command {
         /// Name or ID
         #[arg(required = true, value_name = "CONTAINER")]
         containers: Vec<String>,
+    },
+    /// Show everything about containers or images as JSON
+    Inspect {
+        /// Name or ID
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
     },
     /// List images
     Images,
@@ -96,6 +104,22 @@ struct RunArgs {
     args: Vec<String>,
 }
 
+#[derive(Debug, Args)]
+struct BuildArgs {
+    /// Name of the image, optionally with :tag. Can be repeated
+    #[arg(short, long = "tag", value_name = "NAME")]
+    tags: Vec<String>,
+    /// Path of the Dockerfile [default: Dockerfile in CONTEXT]
+    #[arg(short, long, value_name = "PATH")]
+    file: Option<PathBuf>,
+    /// Set a value for ARG, or take it from the host
+    #[arg(long = "build-arg", value_name = "NAME[=VALUE]")]
+    build_args: Vec<String>,
+    /// Directory with the files that COPY can use
+    #[arg(value_name = "CONTEXT")]
+    context: PathBuf,
+}
+
 /// Runs the program with the arguments of this process.
 pub fn main() -> ExitCode {
     run(std::env::args_os(), Privilege::Root)
@@ -136,6 +160,9 @@ fn run(args: impl IntoIterator<Item = OsString>, privilege: Privilege) -> ExitCo
                 StartFailure::NotExecutable => 126,
                 StartFailure::NotFound => 127,
             }),
+            Error::Interrupted(signal) => {
+                ExitCode::from(u8::try_from(128 + signal).unwrap_or(u8::MAX))
+            }
             _ => failure,
         }
     })
@@ -187,12 +214,26 @@ fn execute(command: Command, privilege: Privilege) -> Result<ExitCode, Error> {
                         ));
                     }
                     RunEvent::Pull(event) => print_event(&mut io::stderr(), event),
-                    RunEvent::CleanupFailed(error) => {
-                        print(writeln!(io::stderr(), "rocker: warning: {error}"));
-                    }
+                    RunEvent::Warning(message) => warn(message),
+                    RunEvent::CleanupFailed(error) => warn(error),
                 },
             )?;
             return Ok(ExitCode::from(code));
+        }
+        Command::Build(args) => {
+            let options = BuildOptions {
+                context: args.context,
+                dockerfile: args.file,
+                tags: args.tags,
+                args: args.build_args,
+            };
+            engine::build(
+                &open_store()?,
+                &Client::new(),
+                &Host::detect(),
+                &options,
+                &mut print_build_event,
+            )?;
         }
         Command::Ps { all } => {
             let containers = engine::list_containers(&open_store()?, all)?;
@@ -211,6 +252,18 @@ fn execute(command: Command, privilege: Privilege) -> Result<ExitCode, Error> {
                 print(writeln!(io::stdout(), "{container}"));
                 Ok(())
             }));
+        }
+        Command::Inspect { names } => {
+            let store = open_store()?;
+            let mut found = Vec::new();
+            let code = for_each(&names, |name| {
+                found.push(engine::inspect(&store, name)?);
+                Ok(())
+            });
+            // `{:#}` writes it on several lines.
+            let found = serde_json::Value::from(found);
+            print(writeln!(io::stdout(), "{found:#}"));
+            return Ok(code);
         }
         Command::Images => {
             let rows = engine::list_images(&open_store()?)?;
@@ -306,6 +359,34 @@ fn data_root() -> PathBuf {
     std::env::var_os("ROCKER_ROOT")
         .filter(|root| !root.is_empty())
         .map_or_else(|| PathBuf::from(DEFAULT_ROOT), PathBuf::from)
+}
+
+fn warn(message: impl std::fmt::Display) {
+    print(writeln!(io::stderr(), "rocker: warning: {message}"));
+}
+
+/// Shows the progress of a build. Commands write to stdout and stderr directly.
+fn print_build_event(event: BuildEvent<'_>) {
+    let out = &mut io::stdout();
+    match event {
+        BuildEvent::Warning(message) => warn(message),
+        BuildEvent::Step {
+            number,
+            total,
+            text,
+        } => print(writeln!(out, "[{number}/{total}] {text}")),
+        BuildEvent::ImageMissing(image) => {
+            print(writeln!(out, "Image {image} is not on this machine"));
+        }
+        BuildEvent::Pull(event) => print_event(out, event),
+        BuildEvent::CleanupFailed(error) => warn(error),
+        BuildEvent::Finished { id, names } => {
+            print(writeln!(out, "Built {id}"));
+            for name in names {
+                print(writeln!(out, "Tagged {}", name.familiar()));
+            }
+        }
+    }
 }
 
 /// Shows the progress of a pull.

@@ -1,5 +1,10 @@
+use std::io;
+use std::path::PathBuf;
+
 use thiserror::Error as ThisError;
 
+use crate::context::ContextError;
+use crate::dockerfile::Problem;
 use crate::reference::{Reference, ReferenceError};
 use crate::registry::RegistryError;
 use crate::runtime::{HostError, RuntimeError};
@@ -59,12 +64,63 @@ pub enum Error {
     /// Neither the image nor the user says what to run.
     #[error("no command to run: the image has none, so add one after the image name")]
     NoCommand,
+    /// Neither a container nor an image has this name or ID.
+    #[error("no such container or image: {0}")]
+    NothingFound(String),
+    /// A name for an image that will be built says which content it has.
+    #[error("cannot name an image {0:?}: use a tag, not a digest")]
+    TagWithDigest(String),
+    /// A value of `--build-arg` has no name.
+    #[error("invalid build argument {0:?}: expected NAME=VALUE or NAME")]
+    InvalidBuildArgument(String),
+    #[error("cannot read the Dockerfile {path:?}: {source}")]
+    DockerfileUnreadable { path: PathBuf, source: io::Error },
+    /// The Dockerfile is wrong or uses something that is not supported.
+    #[error("{}", list_problems(file, problems))]
+    Dockerfile {
+        file: String,
+        problems: Vec<Problem>,
+    },
+    /// A step of a build failed.
+    #[error("{file}:{line}: {instruction}: {source}")]
+    BuildStep {
+        file: String,
+        line: usize,
+        instruction: String,
+        source: Box<Error>,
+    },
+    /// An instruction makes no sense with the values it got.
+    #[error("{0}")]
+    InvalidInstruction(String),
+    #[error("the command failed with exit code {0}")]
+    CommandFailed(u8),
+    #[error("ONBUILD instructions of the base image {0} are not supported by rocker yet")]
+    OnBuildUnsupported(String),
+    #[error("cannot write the image config: {0}")]
+    ImageConfig(io::Error),
+    /// Somebody else has removed files of the store.
+    #[error("{0} layers disappeared from the store during the build")]
+    LayersMissing(usize),
+    /// A signal with this number asked to stop.
+    #[error("interrupted")]
+    Interrupted(i32),
+    /// Files could not be taken from the build context.
+    #[error(transparent)]
+    Context(#[from] ContextError),
     /// A container could not be started or watched.
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
     /// The local data could not be read or changed.
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+fn list_problems(file: &str, problems: &[Problem]) -> String {
+    let lines: Vec<String> = problems
+        .iter()
+        .map(|problem| format!("{file}:{}: {}", problem.line, problem.message))
+        .collect();
+    lines.join("\n")
 }
 
 /// Why a pull failed.

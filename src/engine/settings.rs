@@ -3,7 +3,8 @@
 use crate::error::Error;
 use crate::image::RunDefaults;
 
-const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub(super) const DEFAULT_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Values from the command line that replace those of the image.
 #[derive(Clone, Debug, Default)]
@@ -92,7 +93,7 @@ pub(super) fn combine(
 }
 
 /// Adds a variable or replaces its value.
-fn set(env: &mut Vec<String>, entry: String) {
+pub(super) fn set(env: &mut Vec<String>, entry: String) {
     let name = |entry: &str| entry.split('=').next().unwrap_or_default().to_owned();
     let new = name(&entry);
     match env.iter_mut().find(|existing| name(existing) == new) {

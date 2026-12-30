@@ -19,9 +19,9 @@ use super::registry::Registry;
 use super::{client, list};
 
 /// Programs of the host that the test image contains.
-const TOOLS: [&str; 13] = [
+const TOOLS: [&str; 18] = [
     "sh", "cat", "sleep", "id", "hostname", "ls", "mount", "mknod", "head", "env", "stty", "dd",
-    "date",
+    "date", "rm", "mkdir", "chmod", "stat", "readlink",
 ];
 
 pub struct Rocker {
@@ -141,6 +141,59 @@ impl Rocker {
         self.image("tools", config, &[tools_layer()])
     }
 
+    /// Writes a build context and returns its path.
+    pub fn context(&self, files: &[(&str, &str)]) -> PathBuf {
+        let path = self.base.path().join("context");
+        let _ = fs::remove_dir_all(&path);
+        for (name, content) in files {
+            let file = path.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, content).unwrap();
+        }
+        path
+    }
+
+    /// Builds `app:1` from a Dockerfile without other files.
+    pub fn build(&self, dockerfile: &str) -> Ran {
+        self.build_with(dockerfile, &[], &[])
+    }
+
+    /// Builds `app:1` with files in the context and more options.
+    pub fn build_with(&self, dockerfile: &str, files: &[(&str, &str)], options: &[&str]) -> Ran {
+        let mut all = vec![("Dockerfile", dockerfile)];
+        all.extend(files);
+        self.build_context(&self.context(&all), options)
+    }
+
+    /// Builds `app:1` from a directory.
+    pub fn build_context(&self, context: &Path, options: &[&str]) -> Ran {
+        let mut args = vec!["build", "-t", "app:1"];
+        args.extend(options);
+        args.push(context.to_str().unwrap());
+        self.rocker(&args)
+    }
+
+    /// Runs a line in a new container of `app:1`.
+    pub fn shell(&self, line: &str) -> Ran {
+        self.rocker(&[
+            "run",
+            "--rm",
+            "-u",
+            "0",
+            "--entrypoint",
+            "/bin/sh",
+            "app:1",
+            "-c",
+            line,
+        ])
+    }
+
+    /// One entry of `rocker inspect`.
+    pub fn inspect(&self, name: &str) -> serde_json::Value {
+        let output = self.rocker(&["inspect", name]).ok();
+        serde_json::from_str::<serde_json::Value>(&output).unwrap()[0].take()
+    }
+
     /// IDs of all containers.
     pub fn containers(&self) -> Vec<String> {
         list(&self.root().join("containers"))
@@ -159,7 +212,9 @@ impl Drop for Rocker {
             return;
         }
         // Only what this test has made: the IDs come from its own directory.
-        for id in self.containers() {
+        let builds = list(&self.root().join("tmp"));
+        let builds = builds.iter().map(|name| format!("build-{name}"));
+        for id in self.containers().into_iter().chain(builds) {
             let cgroup = Path::new("/sys/fs/cgroup/rocker").join(id);
             let _ = fs::write(cgroup.join("cgroup.kill"), "1");
             let deadline = Instant::now() + Duration::from_secs(5);

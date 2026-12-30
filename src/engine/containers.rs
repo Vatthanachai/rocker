@@ -94,7 +94,7 @@ fn remove_owned(
 
 /// ID and name of the container meant by a name, an ID or the start of an ID. A
 /// damaged container is only known by its ID.
-fn find(containers: &ContainerList, input: &str) -> Result<(String, String), Error> {
+pub(super) fn find(containers: &ContainerList, input: &str) -> Result<(String, String), Error> {
     let readable = || {
         containers
             .readable

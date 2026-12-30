@@ -16,6 +16,10 @@ use super::InitSpec;
 use super::channel::InitError;
 use crate::{Privilege, sys};
 
+/// Directories right below the root that are created in the writable layer if the
+/// image does not have them.
+pub const MOUNTPOINTS: [&str; 3] = ["proc", "dev", "sys"];
+
 /// Kernel settings that root may read but not write. The kernel checks only the
 /// owner of many of these files, so removing capabilities does not protect them.
 const READ_ONLY: [&str; 5] = [
