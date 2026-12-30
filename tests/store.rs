@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 
 use common::{list, open_store};
-use rocker::store::{Privilege, Store, StoreError};
+use rocker::Privilege;
+use rocker::store::{Store, StoreError};
 
 fn open(root: &std::path::Path) -> Result<Store, StoreError> {
     Store::open(root, Privilege::Unprivileged)
@@ -19,7 +20,10 @@ fn creates_a_private_directory() {
     let base = tempfile::tempdir().unwrap();
     let root = base.path().join("a/b");
     open(&root).unwrap();
-    assert_eq!(list(&root), ["format", "images", "layers", "lock", "tmp"]);
+    assert_eq!(
+        list(&root),
+        ["containers", "format", "images", "layers", "lock", "tmp"]
+    );
     let mode = fs::metadata(&root).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
 
@@ -60,8 +64,17 @@ fn finishes_an_interrupted_first_start() {
     open(base.path()).unwrap();
     assert_eq!(
         list(base.path()),
-        ["format", "images", "layers", "lock", "tmp"]
+        ["containers", "format", "images", "layers", "lock", "tmp"]
     );
+}
+
+#[test]
+fn opens_a_store_made_before_containers_existed() {
+    let base = tempfile::tempdir().unwrap();
+    open(base.path()).unwrap();
+    fs::remove_dir(base.path().join("containers")).unwrap();
+    open(base.path()).unwrap();
+    assert!(base.path().join("containers").is_dir());
 }
 
 #[test]

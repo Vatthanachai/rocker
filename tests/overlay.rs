@@ -8,7 +8,8 @@ use std::os::fd::AsFd;
 use std::process::Command;
 
 use common::layer::Layer;
-use rocker::store::{Privilege, unpack};
+use rocker::Privilege;
+use rocker::store::unpack;
 
 #[test]
 fn the_kernel_applies_whiteouts_and_opaque_directories() {

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use common::layer::{Layer, header};
 use common::list;
-use rocker::store::{Privilege, UnpackError, unpack};
+use rocker::Privilege;
+use rocker::store::{UnpackError, unpack};
 use tar::EntryType;
 use tempfile::TempDir;
 
