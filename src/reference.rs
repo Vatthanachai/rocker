@@ -90,9 +90,28 @@ impl Reference {
 
     /// The short form Docker shows, for example `alpine:latest`.
     pub fn familiar(&self) -> String {
-        let full = self.to_string();
-        let short = full.strip_prefix("docker.io/").unwrap_or(&full);
-        short.strip_prefix("library/").unwrap_or(short).to_owned()
+        let separator = match self.version {
+            Version::Tag(_) => ':',
+            Version::Digest(_) => '@',
+        };
+        format!(
+            "{}{separator}{}",
+            self.familiar_repository(),
+            self.version_text()
+        )
+    }
+
+    /// Like [`Self::familiar`] without the tag or digest.
+    pub fn familiar_repository(&self) -> String {
+        if self.registry == DOCKER_HUB {
+            let repository = &self.repository;
+            repository
+                .strip_prefix("library/")
+                .unwrap_or(repository)
+                .to_owned()
+        } else {
+            format!("{}/{}", self.registry, self.repository)
+        }
     }
 }
 

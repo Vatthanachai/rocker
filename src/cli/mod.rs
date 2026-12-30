@@ -1,0 +1,189 @@
+//! Command line: parsing, output and exit codes.
+
+mod output;
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use crate::Error;
+use crate::Privilege;
+use crate::engine::{self, PullEvent};
+use crate::reference::Reference;
+use crate::registry::Client;
+use crate::store::Store;
+
+/// Where rocker keeps its data unless `ROCKER_ROOT` says otherwise.
+const DEFAULT_ROOT: &str = "/var/lib/rocker";
+/// Exit code for a command line that cannot be parsed, as in Docker.
+const EXIT_USAGE: u8 = 125;
+
+#[derive(Debug, Parser)]
+#[command(name = "rocker", version, about = "Run containers without a daemon")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Download an image from a registry
+    Pull {
+        /// Image name, for example alpine:3.22 or quay.io/org/app
+        image: String,
+    },
+    /// List images
+    Images,
+    /// Remove one or more images
+    Rmi {
+        /// Name or ID
+        #[arg(required = true, value_name = "IMAGE")]
+        images: Vec<String>,
+    },
+}
+
+/// Runs the program with the arguments of this process.
+pub fn main() -> ExitCode {
+    run(std::env::args_os(), Privilege::Root)
+}
+
+/// Like [`main`], but inside a user namespace. For tests only.
+pub fn main_unprivileged() -> ExitCode {
+    run(std::env::args_os(), Privilege::Unprivileged)
+}
+
+fn run(args: impl IntoIterator<Item = OsString>, privilege: Privilege) -> ExitCode {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            // Nothing useful can be done when the terminal is gone.
+            let _ = error.print();
+            return if error.use_stderr() {
+                ExitCode::from(EXIT_USAGE)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
+    execute(cli.command, privilege).unwrap_or_else(|error| {
+        report(&error);
+        ExitCode::FAILURE
+    })
+}
+
+fn report(error: &Error) {
+    let _ = writeln!(io::stderr(), "rocker: {error}");
+}
+
+fn execute(command: Command, privilege: Privilege) -> Result<ExitCode, Error> {
+    // Checked before anything else so that a refused command changes nothing.
+    if !rustix::process::geteuid().is_root() {
+        return Err(Error::NotRoot);
+    }
+    let open_store = || Store::open(data_root(), privilege);
+    match command {
+        Command::Pull { image } => {
+            let reference = parse_reference(&image)?;
+            engine::pull(&open_store()?, &Client::new(), &reference, &mut |event| {
+                print_event(&mut io::stdout(), event)
+            })?;
+        }
+        Command::Images => {
+            let rows = engine::list_images(&open_store()?)?;
+            print(output::print_table(&image_table(&rows)));
+        }
+        Command::Rmi { images } => {
+            let store = open_store()?;
+            return Ok(for_each(&images, |image| {
+                let removed = engine::remove_image(&store, image)?;
+                for name in removed.untagged {
+                    print(writeln!(io::stdout(), "Untagged: {}", name.familiar()));
+                }
+                if let Some(id) = removed.deleted {
+                    print(writeln!(io::stdout(), "Deleted: {id}"));
+                }
+                Ok(())
+            }));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Does the same for every argument. A failure does not stop the others.
+fn for_each(arguments: &[String], mut action: impl FnMut(&str) -> Result<(), Error>) -> ExitCode {
+    let mut code = ExitCode::SUCCESS;
+    for argument in arguments {
+        if let Err(error) = action(argument) {
+            report(&error);
+            code = ExitCode::FAILURE;
+        }
+    }
+    code
+}
+
+/// Ends output to stdout. A reader that went away, such as `head`, is not a
+/// reason to fail.
+fn print(result: io::Result<()>) {
+    let _ = result;
+}
+
+fn image_table(rows: &[engine::ImageRow]) -> Vec<[String; 5]> {
+    let now = jiff::Timestamp::now();
+    let or_none = |text: &Option<String>| text.clone().unwrap_or_else(|| "<none>".to_owned());
+    let header = ["REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE"].map(str::to_owned);
+    std::iter::once(header)
+        .chain(rows.iter().map(|row| {
+            [
+                or_none(&row.repository),
+                or_none(&row.tag),
+                row.id.short().to_owned(),
+                row.created
+                    .map_or_else(|| "N/A".to_owned(), |created| output::age(created, now)),
+                output::size(row.size),
+            ]
+        }))
+        .collect()
+}
+
+fn parse_reference(input: &str) -> Result<Reference, Error> {
+    input.parse().map_err(|source| Error::InvalidReference {
+        input: input.to_owned(),
+        source,
+    })
+}
+
+fn data_root() -> PathBuf {
+    std::env::var_os("ROCKER_ROOT")
+        .filter(|root| !root.is_empty())
+        .map_or_else(|| PathBuf::from(DEFAULT_ROOT), PathBuf::from)
+}
+
+/// Shows the progress of a pull.
+fn print_event(out: &mut dyn Write, event: PullEvent<'_>) {
+    print(match event {
+        PullEvent::Started(reference) => writeln!(out, "Pulling {}", reference.familiar()),
+        PullEvent::LayerExists(layer) => writeln!(out, "{}: Already exists", layer.short()),
+        PullEvent::LayerDownloading { layer, size } => {
+            writeln!(out, "{}: Downloading {}", layer.short(), output::size(size))
+        }
+        PullEvent::LayerComplete(layer) => writeln!(out, "{}: Pull complete", layer.short()),
+        PullEvent::Finished {
+            reference,
+            manifest,
+        } => writeln!(out, "Digest: {manifest}\nPulled {}", reference.familiar()),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn command_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+}

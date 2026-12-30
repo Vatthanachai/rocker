@@ -9,8 +9,11 @@ pub mod cli;
 pub mod digest;
 pub mod engine;
 mod error;
+pub mod image;
+mod privilege;
 pub mod reference;
 pub mod registry;
 pub mod store;
 
 pub use error::Error;
+pub use privilege::Privilege;

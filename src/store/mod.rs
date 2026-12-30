@@ -5,6 +5,7 @@
 //! becomes visible through renames while the [`StoreLock`] is held.
 
 mod compression;
+mod container;
 mod files;
 mod unpack;
 
@@ -13,20 +14,26 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, BufReader};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::Privilege;
 use crate::digest::{Digest, HashingReader};
+use crate::image::ImageConfig;
 use crate::reference::Reference;
 use files::{
     Context, create_dir, open_lock, read_json, replace, sync_dir, to_json, try_lock, write_new,
 };
 
 pub use compression::decompress;
-pub use unpack::{Privilege, UnpackError, unpack};
+pub use container::{
+    Container, ContainerConfig, ContainerState, Containers, DamagedContainer, OwnedContainer,
+    Status, new_id,
+};
+pub use unpack::{UnpackError, unpack};
 
 /// Version of the on-disk layout.
 const FORMAT: &str = "1";
@@ -38,6 +45,7 @@ const DIFF_DIR: &str = "diff";
 const IMAGES_DIR: &str = "images";
 const LAYERS_DIR: &str = "layers";
 const TMP_DIR: &str = "tmp";
+const CONTAINERS_DIR: &str = "containers";
 
 /// File system type of Windows drives in WSL2.
 const V9FS_MAGIC: u64 = 0x0102_1997;
@@ -66,6 +74,8 @@ pub enum StoreError {
     UnsupportedFormat { path: PathBuf, found: String },
     #[error("layer content does not match its digest: expected {expected}, got {actual}")]
     LayerMismatch { expected: Digest, actual: Digest },
+    #[error("container {id} is damaged: {reason}")]
+    DamagedContainer { id: String, reason: String },
     #[error("layer {diff_id}: {source}")]
     Unpack {
         diff_id: Digest,
@@ -99,6 +109,15 @@ pub struct ImageMeta {
     pub size: u64,
     /// When the image was pulled.
     pub pulled_at: jiff::Timestamp,
+}
+
+/// A stored image.
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub id: Digest,
+    pub meta: ImageMeta,
+    /// Empty if the name has moved to another image.
+    pub names: Vec<Reference>,
 }
 
 /// An image that is ready to be added to the store.
@@ -159,7 +178,14 @@ impl Store {
         }
         // The format file is written last, so an interrupted first start leaves
         // only these names.
-        let ours = [LOCK_FILE, IMAGES_DIR, LAYERS_DIR, TMP_DIR, "format.new"];
+        let ours = [
+            LOCK_FILE,
+            IMAGES_DIR,
+            LAYERS_DIR,
+            CONTAINERS_DIR,
+            TMP_DIR,
+            "format.new",
+        ];
         for entry in fs::read_dir(root).context("read", root)? {
             let name = entry.context("read", root)?.file_name();
             // Another process may be creating the store right now.
@@ -215,16 +241,17 @@ impl StoreLock<'_> {
                     found: found.trim().to_owned(),
                 });
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                for name in [IMAGES_DIR, LAYERS_DIR, TMP_DIR] {
-                    let directory = root.join(name);
-                    if !directory.exists() {
-                        create_dir(&directory)?;
-                    }
-                }
-                replace(&path, FORMAT.as_bytes())?;
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("read", &path),
+        }
+        for name in [IMAGES_DIR, LAYERS_DIR, CONTAINERS_DIR, TMP_DIR] {
+            let directory = root.join(name);
+            if !directory.exists() {
+                create_dir(&directory)?;
+            }
+        }
+        if !path.exists() {
+            replace(&path, FORMAT.as_bytes())?;
         }
         // Layers contain set-user-ID programs other users must not reach.
         let mode = fs::metadata(root).context("inspect", root)?.permissions();
@@ -263,8 +290,7 @@ impl StoreLock<'_> {
     pub fn staging(&self) -> Result<Staging, StoreError> {
         let mut random = [0_u8; 16];
         let tmp = self.store.tmp();
-        rustix::rand::getrandom(&mut random, rustix::rand::GetRandomFlags::empty())
-            .context("name a directory in", &tmp)?;
+        random_bytes(&mut random)?;
         let name = format!("{:032x}", u128::from_ne_bytes(random));
         let path = tmp.join(name);
         create_dir(&path)?;
@@ -369,15 +395,150 @@ impl StoreLock<'_> {
         let mut refs = self.refs()?;
         let previous = refs.insert(reference.to_string(), image.id.clone());
         if previous.as_ref() != Some(&image.id) {
-            let path = self.store.root.join(REFS_FILE);
-            replace(&path, &to_json(&refs, &path)?)?;
+            self.write_refs(&refs)?;
         }
         Ok(Commit::Done)
+    }
+
+    /// All images with their names.
+    ///
+    /// # Errors
+    ///
+    /// Fails if an image cannot be read.
+    pub fn images(&self) -> Result<Vec<Image>, StoreError> {
+        let refs = self.refs()?;
+        let directory = self.store.root.join(IMAGES_DIR);
+        let mut images = Vec::new();
+        for entry in fs::read_dir(&directory).context("read", &directory)? {
+            let entry = entry.context("read", &directory)?;
+            let id = entry.file_name().into_string().ok();
+            let Some(id) = id.and_then(|hex| format!("sha256:{hex}").parse().ok()) else {
+                continue;
+            };
+            let Some(meta) = self.image(&id)? else {
+                continue;
+            };
+            let names = refs
+                .iter()
+                .filter(|(_, target)| **target == id)
+                .filter_map(|(name, _)| name.parse().ok())
+                .collect();
+            images.push(Image { id, meta, names });
+        }
+        Ok(images)
+    }
+
+    /// Config of an image, or `None` if the image is not stored.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the config cannot be read.
+    pub fn image_config(&self, id: &Digest) -> Result<Option<ImageConfig>, StoreError> {
+        read_json(&self.store.image(id).join("config.json"))
+    }
+
+    /// Removes a name. The image itself stays.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the list of names cannot be written.
+    pub fn untag(&self, reference: &Reference) -> Result<(), StoreError> {
+        let mut refs = self.refs()?;
+        if refs.remove(&reference.to_string()).is_some() {
+            self.write_refs(&refs)?;
+        }
+        Ok(())
+    }
+
+    /// Removes an image, its names, and the layers nothing else uses. The caller
+    /// has checked that no container uses the image.
+    ///
+    /// The files are deleted when the result is dropped, which should happen
+    /// after the store is unlocked.
+    ///
+    /// # Errors
+    ///
+    /// Fails if another image or a container cannot be read, because its layers
+    /// would then be unknown.
+    pub fn remove_image(&self, id: &Digest) -> Result<Trash, StoreError> {
+        let containers = self.containers()?;
+        if let Some(damaged) = containers.damaged.into_iter().next() {
+            return Err(damaged.error);
+        }
+        let mut used: BTreeSet<Digest> = containers
+            .readable
+            .into_iter()
+            .flat_map(|container| container.config.diff_ids)
+            .collect();
+        for image in self.images()? {
+            if image.id != *id {
+                used.extend(image.meta.diff_ids);
+            }
+        }
+
+        let trash = self.trash()?;
+        let mut refs = self.refs()?;
+        let names = refs.len();
+        refs.retain(|_, target| target != id);
+        if refs.len() != names {
+            self.write_refs(&refs)?;
+        }
+        let image = self.store.image(id);
+        if image.exists() {
+            trash.take(&image)?;
+        }
+        let directory = self.store.root.join(LAYERS_DIR);
+        for entry in fs::read_dir(&directory).context("read", &directory)? {
+            let entry = entry.context("read", &directory)?;
+            let name = entry.file_name();
+            if !used.iter().any(|diff_id| name == diff_id.hex()) {
+                trash.take(&entry.path())?;
+            }
+        }
+        Ok(trash)
+    }
+
+    fn trash(&self) -> Result<Trash, StoreError> {
+        Ok(Trash {
+            staging: self.staging()?,
+        })
+    }
+
+    fn write_refs(&self, refs: &Refs) -> Result<(), StoreError> {
+        let path = self.store.root.join(REFS_FILE);
+        replace(&path, &to_json(refs, &path)?)
     }
 
     fn refs(&self) -> Result<Refs, StoreError> {
         Ok(read_json(&self.store.root.join(REFS_FILE))?.unwrap_or_default())
     }
+}
+
+/// Things moved out of the store. Dropping it deletes them.
+#[derive(Debug)]
+#[must_use = "dropping it deletes the files, preferably without the store lock"]
+pub struct Trash {
+    staging: Staging,
+}
+
+impl Trash {
+    fn take(&self, path: &Path) -> Result<(), StoreError> {
+        // Images and layers are both named by a digest; the parent directory
+        // keeps them apart.
+        let parent = path.parent().and_then(Path::file_name).unwrap_or_default();
+        let name = path.file_name().unwrap_or_default();
+        let mut target_name = parent.to_owned();
+        target_name.push("-");
+        target_name.push(name);
+        fs::rename(path, self.staging.path.join(target_name)).context("remove", path)
+    }
+}
+
+fn random_bytes(buffer: &mut [u8]) -> Result<(), StoreError> {
+    // Requests of up to 256 bytes are never cut short.
+    rustix::rand::getrandom(buffer, rustix::rand::GetRandomFlags::empty())
+        .context("read", Path::new("/dev/urandom"))?;
+    Ok(())
 }
 
 /// Private directory for work in progress. It is locked while in use and

@@ -22,6 +22,18 @@ pub enum Error {
         reference: Reference,
         source: Box<PullError>,
     },
+    /// No image has this name or ID.
+    #[error("no such image: {0}")]
+    ImageNotFound(String),
+    /// More than one image or container ID starts with the given text.
+    #[error("{0} matches more than one ID, use more characters")]
+    AmbiguousId(String),
+    /// The image cannot be removed because of these containers.
+    #[error("cannot remove image {image}: used by container {containers}")]
+    ImageInUse { image: String, containers: String },
+    /// Removing an image by ID would remove more than one name.
+    #[error("cannot remove image {image}: it has several names, remove them one by one: {names}")]
+    ImageHasSeveralNames { image: String, names: String },
     /// The local data could not be read or changed.
     #[error(transparent)]
     Store(#[from] StoreError),

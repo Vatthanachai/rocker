@@ -5,6 +5,17 @@ edition = "2024"
 rust-version = "1.100"
 description = "A small Docker-like container tool for Linux"
 publish = false
+default-run = "rocker"
+
+[[bin]]
+name = "rocker"
+path = "src/main.rs"
+
+# Runs rocker inside a user namespace, so that tests need no root.
+[[bin]]
+name = "rocker-userns"
+path = "tests/bin/userns.rs"
+test = false
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

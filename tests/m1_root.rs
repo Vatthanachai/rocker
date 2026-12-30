@@ -11,7 +11,8 @@ use std::process::{Command, Output};
 use common::layer::{Layer, header};
 use common::list;
 use common::registry::Registry;
-use rocker::store::{Privilege, unpack};
+use rocker::Privilege;
+use rocker::store::unpack;
 use tar::EntryType;
 
 fn require_root() {

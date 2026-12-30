@@ -4,8 +4,10 @@
 pub mod layer;
 pub mod registry;
 
+use rocker::Privilege;
+use rocker::digest::Digest;
 use rocker::registry::Client;
-use rocker::store::{Privilege, Store};
+use rocker::store::{ContainerConfig, OwnedContainer, Store, new_id};
 use std::path::Path;
 use std::time::Duration;
 
@@ -27,4 +29,27 @@ pub fn list(path: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Records a container that was created but not started.
+pub fn create_container(store: &Store, image_id: &Digest, name: &str) -> OwnedContainer {
+    let lock = store.lock().unwrap();
+    let image = lock.image(image_id).unwrap().unwrap();
+    let config = ContainerConfig {
+        id: new_id().unwrap(),
+        name: name.to_owned(),
+        image_id: image_id.clone(),
+        image: "app:1".to_owned(),
+        diff_ids: image.diff_ids,
+        argv: vec!["/bin/true".to_owned()],
+        env: Vec::new(),
+        working_dir: "/".to_owned(),
+        user: String::new(),
+        hostname: "test".to_owned(),
+        tty: false,
+        stdin: false,
+        auto_remove: false,
+        created_at: jiff::Timestamp::now(),
+    };
+    lock.create_container(&config).unwrap()
 }

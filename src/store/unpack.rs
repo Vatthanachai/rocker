@@ -25,6 +25,8 @@ use rustix::io::Errno;
 use tar::EntryType;
 use thiserror::Error;
 
+use crate::Privilege;
+
 /// Prefix of names that mark a deletion.
 const WHITEOUT: &[u8] = b".wh.";
 /// Marks its directory as hiding everything below it in lower layers.
@@ -37,24 +39,11 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-/// Whether the process may do what unpacking an image exactly requires.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Privilege {
-    /// Keep owners and file capabilities, and mark opaque directories with the
-    /// `trusted.` attribute that a normal overlay mount reads.
-    Root,
-    /// Leave owners and file capabilities out and use the `user.` attribute.
-    /// Such a store only works with an overlay mounted with `userxattr`; it
-    /// exists so that tests can run without root.
-    Unprivileged,
-}
-
-impl Privilege {
-    fn opaque_attribute(self) -> &'static str {
-        match self {
-            Self::Root => "trusted.overlay.opaque",
-            Self::Unprivileged => "user.overlay.opaque",
-        }
+/// Attribute that marks a directory as hiding the lower layers.
+fn opaque_attribute(privilege: Privilege) -> &'static str {
+    match privilege {
+        Privilege::Root => "trusted.overlay.opaque",
+        Privilege::Unprivileged => "user.overlay.opaque",
     }
 }
 
@@ -494,7 +483,7 @@ impl Unpacker<'_> {
     fn set_opaque(&self, directory: BorrowedFd<'_>) -> Result<(), Failure> {
         Ok(fsetxattr(
             directory,
-            self.privilege.opaque_attribute(),
+            opaque_attribute(self.privilege),
             b"y",
             XattrFlags::empty(),
         )?)
