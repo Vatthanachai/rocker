@@ -124,7 +124,12 @@ pub fn build(
             total,
             text: &step.text,
         });
-        let result = builder.perform(step, events);
+        let mut warnings = Vec::new();
+        let result = builder.perform(step, &mut warnings, events);
+        for warning in warnings {
+            let message = format!("{file}:{}: {warning}", step.line);
+            events(BuildEvent::Warning(&message));
+        }
         // A command that was killed looks as if it had failed.
         builder.check_stopped()?;
         result.map_err(|error| failed(step.line, &step.text, error))?;
@@ -232,11 +237,13 @@ impl Builder<'_> {
     fn perform(
         &mut self,
         step: &dockerfile::Step,
+        warnings: &mut Vec<String>,
         events: &mut dyn FnMut(BuildEvent<'_>),
     ) -> Result<(), Error> {
         let action = self.stage.apply(&step.instruction);
+        warnings.append(&mut self.stage.warnings);
         let mut diff_id = None;
-        if let Some(task) = self.task(action.map_err(Error::InvalidInstruction)?)? {
+        if let Some(task) = self.task(action.map_err(Error::InvalidInstruction)?, warnings)? {
             let mountpoints: &[&str] = match &task {
                 Task::Command { .. } => &MOUNTPOINTS,
                 Task::Files(_) => &[],
@@ -253,7 +260,7 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn task(&self, action: Action) -> Result<Option<Task>, Error> {
+    fn task(&self, action: Action, warnings: &mut Vec<String>) -> Result<Option<Task>, Error> {
         Ok(Some(match action {
             Action::Nothing => return Ok(None),
             Action::Run { argv, env } => Task::Command { argv, env },
@@ -270,6 +277,9 @@ impl Builder<'_> {
                 let mut found = Vec::new();
                 for source in &sources {
                     let matches = self.context.find(source)?;
+                    if matches.is_empty() {
+                        warnings.push(format!("{source:?} matches no files and copies nothing"));
+                    }
                     if matches.len() > 1 && !into_directory {
                         return Err(Error::InvalidInstruction(format!(
                             "{source:?} matches several files, so the destination has to end with /"

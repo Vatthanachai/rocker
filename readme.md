@@ -88,7 +88,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 - หนึ่งข้อใช้อินเทอร์เน็ต
 - ผลที่คาด: ผ่าน 40 ข้อ ไม่มีข้อที่ล้มเหลว ผ่านทั้งบน kali-linux และ Ubuntu-24.04 เมื่อ 2026-12-30
 
-Test ของ build ที่ต้องใช้ root มี 30 ข้อ ทำงานในโฟลเดอร์ชั่วคราวแบบเดียวกันและไม่ใช้อินเทอร์เน็ต ยังไม่ได้รัน
+Test ของ build ที่ต้องใช้ root มี 36 ข้อ ทำงานในโฟลเดอร์ชั่วคราวแบบเดียวกันและไม่ใช้อินเทอร์เน็ต ยังไม่ได้รัน
 
 ```bash
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m2a_root -- --ignored

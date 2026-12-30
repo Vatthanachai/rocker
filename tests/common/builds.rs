@@ -31,6 +31,11 @@ macro_rules! test_builds {
             ignored_files_stay_out,
             files_outside_the_context_stay_out,
             missing_sources_are_named,
+            patterns_may_match_nothing,
+            symlinks_are_followed_when_they_are_the_destination,
+            new_directories_get_the_mode_too,
+            the_later_of_arg_and_env_wins,
+            an_empty_working_directory_changes_nothing,
             symlinks_of_the_image_stay_inside_when_copying,
             deleted_files_are_only_gone_in_the_new_image,
             the_shell_can_be_changed,
@@ -356,12 +361,15 @@ pub fn files_outside_the_context_stay_out(rocker: &Rocker) {
         "COPY link /x",
         "COPY absolute /x",
         "COPY up/outside /x",
-        "COPY up/out* /x/",
     ] {
         let message = failed(build(instruction));
         assert!(message.contains("Dockerfile:2: "), "{message}");
         assert!(message.contains("is not in the build context"), "{message}");
     }
+    let ran = build("COPY up/out* /x/\nCOPY link* absolut* /x/");
+    assert_eq!(ran.stderr.matches("matches no files").count(), 3, "{ran:?}");
+    ran.ok();
+    assert_eq!(rocker.shell("ls /x || echo nothing").ok(), "nothing\n");
     // Symlinks below a directory stay symlinks, and lead nowhere in the image.
     build("COPY . /x\nCOPY up/ /y").ok();
     let output = rocker.shell("readlink /x/link /y/up; cat /x/link || echo missing");
@@ -378,7 +386,7 @@ pub fn files_outside_the_context_stay_out(rocker: &Rocker) {
 /// AC-008-5
 pub fn missing_sources_are_named(rocker: &Rocker) {
     let tools = rocker.tools();
-    for source in ["nope", "ignored", "no*"] {
+    for source in ["nope", "ignored"] {
         let dockerfile = format!("FROM {tools}\n\nCOPY {source} /x");
         let files = [(".dockerignore", "ignored"), ("ignored", "")];
         let message = failed(rocker.build_with(&dockerfile, &files, &[]));
@@ -404,20 +412,106 @@ pub fn symlinks_of_the_image_stay_inside_when_copying(rocker: &Rocker) {
         json!({"Env": ["PATH=/bin"]}),
         &[tools_layer(), layer],
     );
-    // A symlink to nowhere is not a directory.
-    let message = failed(rocker.build(&format!("FROM {image}\nCOPY Dockerfile /absolute/")));
-    assert!(
-        message.contains("cannot be created") || message.contains("exists"),
-        "{message}"
-    );
     let dockerfile = format!(
-        "FROM {image}\nRUN mkdir -p {victim}\nCOPY Dockerfile /absolute/\n\
+        "FROM {image}\nCOPY Dockerfile /absolute/\n\
          COPY Dockerfile /relative/two\nCOPY Dockerfile /file\nWORKDIR /absolute/sub"
     );
     rocker.build(&dockerfile).ok();
     assert!(list(host.path()).is_empty());
     let output = rocker.shell(&format!("echo $(ls {victim}); stat -c %F /file"));
-    assert_eq!(output.ok(), "Dockerfile sub two\nregular file\n");
+    assert_eq!(output.ok(), "Dockerfile file sub two\nsymbolic link\n");
+}
+
+/// Files that are optional are often copied like this.
+pub fn patterns_may_match_nothing(rocker: &Rocker) {
+    let tools = rocker.tools();
+    let dockerfile =
+        format!("FROM {tools}\nCOPY *.none /none/\nCOPY f *.none i* /some/\nCOPY *.none /none");
+    let files = [(".dockerignore", "ignored"), ("ignored", ""), ("f", "")];
+    let ran = rocker.build_with(&dockerfile, &files, &[]);
+    for (line, pattern) in [(2, "*.none"), (3, "*.none"), (3, "i*"), (4, "*.none")] {
+        let warning = format!("warning: Dockerfile:{line}: \"{pattern}\" matches no files");
+        assert!(ran.stderr.contains(&warning), "{ran:?}");
+    }
+    ran.ok();
+    let output = rocker.shell("ls /some; ls /none || echo missing").ok();
+    assert_eq!(output, "f\nmissing\n");
+}
+
+/// Only what the instruction names is followed, not what is copied below it.
+pub fn symlinks_are_followed_when_they_are_the_destination(rocker: &Rocker) {
+    let links = Layer::new()
+        .symlink("absolute", "/real/file")
+        .dir("k")
+        .symlink("k/up", "../../../real/other")
+        .symlink("k/n", "/t")
+        .symlink("dangling", "/new/dir/file")
+        .symlink("directory", "/made")
+        .symlink("loop", "loop")
+        .finish();
+    let config = json!({"Env": ["PATH=/bin"]});
+    let image = rocker.image("links", config, &[tools_layer(), links]);
+    let dockerfile = format!(
+        "FROM {image}\nRUN mkdir /real && echo old > /real/file && echo old > /t\nCOPY f /absolute\nCOPY f /k/up\nCOPY f /dangling\n\
+         COPY f /directory/\nCOPY dir/ /k/\nCOPY f /k/"
+    );
+    let files = [("f", "new\n"), ("dir/n", "n\n")];
+    rocker.build_with(&dockerfile, &files, &[]).ok();
+    let script = "cat /real/file /real/other /new/dir/file /made/f /t /k/n; \
+                  readlink /absolute /k/up /dangling /directory; stat -c %F /k/n";
+    assert_eq!(
+        rocker.shell(script).ok(),
+        "new\nnew\nnew\nnew\nold\nn\n/real/file\n../../../real/other\n/new/dir/file\n/made\n\
+         regular file\n"
+    );
+    let dockerfile = format!("FROM {image}\nCOPY f /loop");
+    let message = failed(rocker.build_with(&dockerfile, &files, &[]));
+    assert!(message.contains("Dockerfile:2: "), "{message}");
+    assert!(
+        message.contains("Too many levels of symbolic links"),
+        "{message}"
+    );
+}
+
+pub fn new_directories_get_the_mode_too(rocker: &Rocker) {
+    let tools = rocker.tools();
+    let dockerfile = format!(
+        "FROM {tools}\nRUN mkdir /old\nCOPY --chmod=700 dir /new\nCOPY --chmod=1710 f /deep/er/\n\
+         COPY --chmod=700 f /old/er/f\nCOPY --chmod=go-rwx dir /symbolic\nCOPY f /plain/f"
+    );
+    let files = [("f", ""), ("dir/sub/f", "")];
+    rocker.build_with(&dockerfile, &files, &[]).ok();
+    let script = "stat -c '%n %a' /new /new/sub /deep /deep/er /deep/er/f /old /old/er \
+                  /symbolic /symbolic/sub /plain";
+    let expected = "/new 700\n/new/sub 700\n/deep 710\n/deep/er 710\n/deep/er/f 1710\n/old 755\n\
+                    /old/er 700\n/symbolic 755\n/symbolic/sub 700\n/plain 755\n";
+    assert_eq!(rocker.shell(script).ok(), expected);
+}
+
+/// The environment of a container only has the value of `ENV`.
+pub fn the_later_of_arg_and_env_wins(rocker: &Rocker) {
+    let tools = rocker.tools();
+    let dockerfile = format!(
+        "FROM {tools}\nENV V=env\nARG V=late\nRUN echo \"$V\" > /v\nLABEL v=$V\nARG W=arg\n\
+         ENV W=env\nRUN echo \"$W\" >> /v"
+    );
+    for (options, expected) in [(&[][..], "late"), (&["--build-arg", "V=cli"], "cli")] {
+        rocker.build_with(&dockerfile, &[], options).ok();
+        assert_eq!(rocker.inspect("app:1")["Config"]["Labels"]["v"], expected);
+        let output = rocker.shell("cat /v; echo $V $W").ok();
+        assert_eq!(output, format!("{expected}\nenv\nenv env\n"));
+    }
+}
+
+pub fn an_empty_working_directory_changes_nothing(rocker: &Rocker) {
+    let tools = rocker.tools();
+    let ran = rocker.build(&format!("FROM {tools}\nWORKDIR /a\nWORKDIR $none"));
+    let warning = "Dockerfile:3: WORKDIR is empty and stays /a";
+    assert!(ran.stderr.contains(warning), "{ran:?}");
+    ran.ok();
+    assert_eq!(rocker.shell("pwd").ok(), "/a\n");
+    rocker.build(&format!("FROM {tools}\nWORKDIR $none")).ok();
+    assert_eq!(rocker.shell("pwd").ok(), "/\n");
 }
 
 /// AC-007-13

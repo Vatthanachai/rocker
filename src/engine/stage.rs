@@ -132,12 +132,14 @@ pub(super) struct Stage {
     /// Without its `config` part, which is in `defaults`.
     config: ImageConfig,
     defaults: RunDefaults,
-    /// Values of the `ARG` instructions so far.
+    /// Values of the `ARG` instructions that no later `ENV` has replaced.
     args: BTreeMap<String, String>,
     /// Whether this Dockerfile has a `CMD` so far.
     has_cmd: bool,
     /// Layers from bottom to top.
     pub(super) layers: Vec<Digest>,
+    /// About the last instruction.
+    pub(super) warnings: Vec<String>,
 }
 
 impl Stage {
@@ -153,6 +155,7 @@ impl Stage {
             args: BTreeMap::new(),
             has_cmd: false,
             layers,
+            warnings: Vec::new(),
         }
     }
 
@@ -169,13 +172,17 @@ impl Stage {
         self.defaults.user.as_deref().unwrap_or_default()
     }
 
-    /// `ENV` wins over `ARG`.
+    /// The later one of `ENV` and `ARG` wins.
     fn lookup(&self, name: &str) -> Option<String> {
         let env = self.defaults.env.iter().flatten();
-        env.filter_map(|entry| entry.split_once('='))
-            .find(|(known, _)| *known == name)
-            .map(|(_, value)| value.to_owned())
-            .or_else(|| self.args.get(name).cloned())
+        let mut env = env.filter_map(|entry| entry.split_once('='));
+        self.args
+            .get(name)
+            .cloned()
+            .or_else(|| {
+                env.find(|(known, _)| *known == name)
+                    .map(|(_, value)| value.to_owned())
+            })
             .or_else(|| (name == "PATH").then(|| DEFAULT_PATH.to_owned()))
     }
 
@@ -212,11 +219,11 @@ impl Stage {
                 set(&mut env, format!("{name}={value}"));
             }
         }
-        for (name, value) in &self.args {
-            set(&mut env, format!("{name}={value}"));
-        }
         for entry in self.defaults.env.iter().flatten() {
             set(&mut env, entry.clone());
+        }
+        for (name, value) in &self.args {
+            set(&mut env, format!("{name}={value}"));
         }
         env
     }
@@ -234,7 +241,8 @@ impl Stage {
             Instruction::Workdir(path) => {
                 let path = self.expand(path);
                 if path.is_empty() {
-                    return Err("the path is empty".to_owned());
+                    let warning = format!("WORKDIR is empty and stays {}", self.working_dir());
+                    self.warnings.push(warning);
                 }
                 let path = absolute(self.working_dir(), &path);
                 self.defaults.working_dir = Some(path.clone());
@@ -248,6 +256,7 @@ impl Stage {
                 let pairs = self.expand_pairs(pairs)?;
                 let env = self.defaults.env.get_or_insert_default();
                 for (name, value) in pairs {
+                    self.args.remove(&name);
                     set(env, format!("{name}={value}"));
                 }
             }
@@ -526,7 +535,10 @@ mod tests {
             ("ARG A=1\nFROM x\nARG A=2\nRUN x", &[], &["A=2"]),
             ("ARG A=1\nFROM x\nARG A\nRUN x", &[("A", "3")], &["A=3"]),
             ("FROM x\nARG A=1\nENV A=e\nRUN x", &[("A", "3")], &["A=e"]),
-            ("FROM x\nENV A=e\nARG A=1\nRUN x", &[], &["A=e"]),
+            ("FROM x\nENV A=e\nARG A=1\nRUN x", &[], &["A=1"]),
+            ("FROM x\nENV A=e\nARG A=1\nRUN x", &[("A", "3")], &["A=3"]),
+            ("FROM x\nENV A=e\nARG A\nRUN x", &[], &["A=e"]),
+            ("FROM x\nENV A=e\nARG A=1\nENV A=2\nRUN x", &[], &["A=2"]),
             ("FROM x\nARG A\nRUN x", &[], &[]),
             ("FROM x\nARG A=1 B=$A\nRUN x", &[], &["A=1", "B=1"]),
             ("FROM x\nARG TARGETARCH\nRUN x", &[], &["TARGETARCH=amd64"]),
@@ -537,6 +549,10 @@ mod tests {
         // AC-007-5
         let dockerfile = "FROM x\nARG A=1\nENV B=$A\n";
         assert_eq!(config(json!({}), dockerfile), json!({"Env": ["B=1"]}));
+        // Only the value of ENV stays in the image.
+        let dockerfile = "FROM x\nENV A=e\nARG A=1\nLABEL a=$A\n";
+        let expected = json!({"Env": ["A=e"], "Labels": {"a": "1"}});
+        assert_eq!(config(json!({}), dockerfile), expected);
     }
 
     #[test]
@@ -570,6 +586,15 @@ mod tests {
         let relative = config(json!({"WorkingDir": "/w"}), "FROM x\nWORKDIR x");
         assert_eq!(relative["WorkingDir"], "/w/x");
         assert_eq!(absolute("/", "../.."), "/");
+        for (dockerfile, expected) in [
+            ("FROM x\nWORKDIR /a\nWORKDIR $none", "/a"),
+            ("FROM x\nWORKDIR $none", "/"),
+        ] {
+            let (stage, _) = build(json!({}), dockerfile, &[]).unwrap();
+            assert_eq!(stage.working_dir(), expected);
+            let warning = format!("WORKDIR is empty and stays {expected}");
+            assert_eq!(stage.warnings, [warning]);
+        }
     }
 
     /// AC-007-11, AC-007-12 and AC-007-14
@@ -679,7 +704,6 @@ mod tests {
             ("EXPOSE 80/x", "invalid port"),
             ("EXPOSE 9-8", "invalid port"),
             ("USER $none", "user is empty"),
-            ("WORKDIR $none", "path is empty"),
             ("ENV $none=x", "invalid name"),
         ] {
             let result = build(json!({}), &format!("FROM x\n\n{line}"), &[]);

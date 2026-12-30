@@ -113,15 +113,16 @@ impl BuildContext {
         &self.root
     }
 
-    /// Everything that a source of `COPY` stands for. More than one result is
-    /// only possible for patterns.
+    /// Everything that a source of `COPY` stands for. Only a pattern can have
+    /// more than one result, or none.
     ///
     /// # Errors
     ///
-    /// Fails if nothing is found or something cannot be copied.
+    /// Fails if a path is not found or something cannot be copied.
     pub fn find(&self, source: &str) -> Result<Vec<CopySource>> {
         let path = normalize(source);
-        let paths = if is_pattern(&path) {
+        let is_pattern = is_pattern(&path);
+        let paths = if is_pattern {
             self.expand(&path)?
         } else {
             vec![path]
@@ -130,7 +131,7 @@ impl BuildContext {
         for path in paths {
             found.extend(self.source(&path)?);
         }
-        if found.is_empty() {
+        if found.is_empty() && !is_pattern {
             return Err(ContextError::NotFound(source.to_owned()));
         }
         Ok(found)
@@ -387,7 +388,10 @@ mod tests {
         assert_eq!(listed(&context, "d/[x-z]"), ["d/x"]);
         assert_eq!(listed(&context, "*/e"), ["d/e/y"]);
         assert_eq!(listed(&context, ".").len(), 8);
-        for missing in ["nope", "a.txt/x", "*.zip", "nope/*"] {
+        for pattern in ["*.zip", "nope/*", "a.txt/*"] {
+            assert_eq!(context.find(pattern).unwrap(), [], "{pattern}");
+        }
+        for missing in ["nope", "a.txt/x"] {
             assert!(
                 matches!(context.find(missing), Err(ContextError::NotFound(name)) if name == missing),
                 "{missing}"

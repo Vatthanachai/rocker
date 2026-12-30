@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use super::mode::ModeChange;
 use crate::Privilege;
 
+/// As many symlinks as the kernel follows.
+const MAX_SYMLINKS: usize = 40;
+
 /// What to do instead of running a command.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FileTask {
@@ -118,27 +121,33 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn perform(&self, task: &FileTask) -> Result<()> {
         match task {
-            FileTask::CreateDirectory { path, .. } => self.create_directories(Path::new(path)),
+            FileTask::CreateDirectory { path, .. } => {
+                let path = follow(Path::new(path)).context("find", Path::new(path))?;
+                self.create_directories(&path, None)
+            }
             FileTask::Copy(copy) => self.copy(copy),
         }
     }
 
     fn copy(&self, task: &CopyTask) -> Result<()> {
-        let destination = Path::new(&task.destination);
+        let mode = task.mode.as_ref().and_then(ModeChange::of_new_directory);
         // Set at the end, because adding files changes the time of a directory.
         let mut directory_times = Vec::new();
         for source in &task.sources {
+            let named = Path::new(&task.destination);
+            // Files that end up below it replace symlinks instead.
+            let destination = follow(named).context("find", named)?;
             let target = if source.is_directory {
-                self.create_directories(destination)?;
-                destination.to_owned()
+                self.create_directories(&destination, mode)?;
+                destination
             } else if task.into_directory || destination.is_dir() {
-                self.create_directories(destination)?;
+                self.create_directories(&destination, mode)?;
                 destination.join(&source.name)
             } else {
                 if let Some(parent) = destination.parent() {
-                    self.create_directories(parent)?;
+                    self.create_directories(parent, mode)?;
                 }
-                destination.to_owned()
+                destination
             };
             for entry in &source.entries {
                 let from = join(&source.path, &entry.path);
@@ -161,7 +170,7 @@ impl Worker {
     }
 
     /// Creates missing directories. Existing ones stay as they are.
-    fn create_directories(&self, path: &Path) -> Result<()> {
+    fn create_directories(&self, path: &Path, mode: Option<u32>) -> Result<()> {
         let mut current = PathBuf::from("/");
         for part in path.components() {
             let Component::Normal(part) = part else {
@@ -174,6 +183,10 @@ impl Worker {
             }
             fs::create_dir(&current).context("create", &current)?;
             self.own(&current)?;
+            if let Some(mode) = mode {
+                let mode = Mode::from_raw_mode(mode);
+                rustix::fs::chmod(&current, mode).context("change", &current)?;
+            }
         }
         Ok(())
     }
@@ -271,6 +284,41 @@ impl Worker {
         let flags = AtFlags::SYMLINK_NOFOLLOW;
         chownat(CWD, path, Some(uid), Some(gid), flags).context("change the owner of", path)
     }
+}
+
+/// Finds what an absolute path stands for, even if that does not exist. `..`
+/// stops at the root, as it does in the kernel.
+fn follow(path: &Path) -> io::Result<PathBuf> {
+    let mut remaining: Vec<PathBuf> = vec![path.to_owned()];
+    let mut current = PathBuf::from("/");
+    let mut symlinks = 0;
+    while let Some(path) = remaining.pop() {
+        let mut components = path.components();
+        let Some(component) = components.next() else {
+            continue;
+        };
+        remaining.push(components.as_path().to_owned());
+        match component {
+            Component::RootDir => current = PathBuf::from("/"),
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::Normal(name) => match fs::read_link(current.join(name)) {
+                Ok(link) => {
+                    symlinks += 1;
+                    if symlinks > MAX_SYMLINKS {
+                        return Err(Errno::LOOP.into());
+                    }
+                    remaining.push(link);
+                }
+                // Missing, or not a symlink. Anything else shows when the path
+                // is used.
+                Err(_) => current.push(name),
+            },
+            Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(current)
 }
 
 /// Unlike [`Path::join`], an empty path adds no slash.
@@ -380,6 +428,34 @@ mod tests {
         .unwrap();
         let copied = worker.copy_file(Path::new("pipe"), &target, &task);
         assert!(copied.is_err());
+    }
+
+    #[test]
+    fn symlinks_are_followed_from_the_root() {
+        let base = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(base.path()).unwrap();
+        let path = |name: &str| base.join(name);
+        fs::create_dir(path("d")).unwrap();
+        symlink(path("missing/file"), path("absolute")).unwrap();
+        symlink("d/../d/./new", path("relative")).unwrap();
+        symlink("absolute", path("twice")).unwrap();
+        symlink("d", path("directory")).unwrap();
+        let up = "../".repeat(50);
+        symlink(format!("{up}top"), path("up")).unwrap();
+        symlink("loop", path("loop")).unwrap();
+        for (name, expected) in [
+            ("plain", path("plain")),
+            ("absolute", path("missing/file")),
+            ("relative", path("d/new")),
+            ("twice", path("missing/file")),
+            ("directory/x/y", path("d/x/y")),
+            ("up/x", PathBuf::from("/top/x")),
+        ] {
+            assert_eq!(follow(&path(name)).unwrap(), expected, "{name}");
+        }
+        let error = follow(&path("loop")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(Errno::LOOP.raw_os_error()));
+        assert_eq!(follow(Path::new("/")).unwrap(), Path::new("/"));
     }
 
     /// The kernel gives up a lookup when anything is renamed at the same time.

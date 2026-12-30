@@ -47,6 +47,15 @@ impl ModeChange {
         clauses.map(|clauses| Self::Symbolic(clauses.concat()))
     }
 
+    /// Mode of the directories that are made for a copy. Clauses change what a
+    /// file had before, which these have not.
+    pub(super) fn of_new_directory(&self) -> Option<u32> {
+        match self {
+            Self::Exact(mode) => Some(mode & 0o777),
+            Self::Symbolic(_) => None,
+        }
+    }
+
     pub(super) fn apply(&self, mode: u32, is_directory: bool) -> u32 {
         let clauses = match self {
             Self::Exact(mode) => return *mode,
