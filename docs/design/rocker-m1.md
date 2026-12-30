@@ -207,7 +207,7 @@ mount ทั้งหมดอยู่ใน namespace ของ container kern
 11. ตั้ง `PDEATHSIG=SIGKILL` **หลัง**ขั้น 10 เพราะการเปลี่ยน credential ล้างค่านี้ แล้วส่ง `ready` และรอ `go` ถ้า socket ปิดแสดงว่า supervisor ตายไปแล้ว ให้จบ
 12. คืน signal ทั้งหมดเป็นค่าเริ่มต้น หา executable จาก `PATH` ของ container (เฉพาะรายการแบบ absolute) แล้ว `execve`
 
-M1 ไม่เปิด network: namespace ใหม่มีเพียง `lo` ที่ยังปิด และไม่เขียน `/etc/hosts` หรือ `/etc/resolv.conf` (REQ-011 ใน M2)
+M1 ไม่เปิด network: namespace ใหม่มีเพียง `lo` ที่ยังปิด และไม่เขียน `/etc/hosts` หรือ `/etc/resolv.conf` ส่วนนี้เพิ่มแล้วใน [M2a](rocker-m2a.md#network)
 
 ### การลดสิทธิ์
 

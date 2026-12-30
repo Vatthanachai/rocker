@@ -4,7 +4,7 @@
 อัปเดตล่าสุด: 2026-12-30
 อ้างอิง: [requirement](../requirements/rocker-v1.md) REQ-006, 007, 008, 010, 011, 025 และ AC-018-3, [design M1](rocker-m1.md), [ADR-0004](../adr/0004-container-network.md)
 
-ความคืบหน้า (2026-12-30): เขียนโค้ดแล้วทุกส่วน network (REQ-011) อยู่ใน `src/runtime/network/` test ผ่านบน kali-linux แบบไม่ใช้ root เหลือ: ยืนยันบน Ubuntu-24.04, รันชุด network ซ้ำ, `tests/live_network.rs` (ใช้อินเทอร์เน็ต), อัปเดตเอกสารนี้ ADR-0004 และ `readme.md` ให้ตรงกับโค้ด และให้ผู้ใช้รัน root test
+ความคืบหน้า (2026-12-30): เขียนโค้ดครบทุกส่วน test ที่ไม่ใช้ root และ `tests/live_network.rs` ผ่านทั้งบน kali-linux และ Ubuntu-24.04 เหลือรัน root test ของ `m2a_root` และ `network_root` แล้วจึงปิด M2a
 
 ## ภาพรวม
 
@@ -30,6 +30,7 @@ flowchart LR
 | `engine::build` | หา base image รันแต่ละขั้น และบันทึก image |
 | `engine::inspect` | ข้อมูลของ container และ image เป็น JSON |
 | `runtime::files` | คัดลอกไฟล์และสร้างโฟลเดอร์ภายใน container |
+| `runtime::network` | network ของ container ใน thread ของ supervisor |
 | `store::build` | พื้นที่ชั่วคราวของ build และ layer ที่กำลังใช้ |
 | `store::pack` | เปลี่ยน `upper/` เป็น tar เพื่อคิด diffID |
 
@@ -83,6 +84,55 @@ flowchart LR
 
 ต่างจาก Docker โดยตั้งใจ: หลายต้นทางหรือ pattern ที่ตรงหลายไฟล์โดยปลายทางไม่ลงท้าย `/` ใน Docker 29 ไฟล์ทับกันจนเหลือไฟล์เดียว rocker ให้ล้มเหลวตาม AC-007-10
 
+## Network
+
+รองรับ REQ-011 ตามทางเลือก ค. ใน [ADR-0004](../adr/0004-container-network.md) ใช้ทั้ง `run` และ `RUN` ไม่แก้ค่าใดของ host
+
+```mermaid
+flowchart LR
+  A[โปรแกรมใน container] --> E[eth0 เป็น TUN]
+  E -->|fd ส่งผ่าน socket ของ init| T[thread network ใน supervisor]
+  T -->|TCP, UDP| S[socket ธรรมดาบน host]
+  T -->|port 53 ของ 10.0.2.3-5| D[resolver ของ host]
+```
+
+| ไฟล์ใน `src/runtime/network/` | หน้าที่ |
+|---|---|
+| `interface.rs` | init สร้าง TUN และเปิด `lo` ด้วย `rtnetlink` |
+| `stack.rs` | รับ packet และดูแลทุก connection ใน loop เดียว |
+| `tcp.rs`, `udp.rs` | connection หนึ่งตัวและคู่รับส่ง UDP หนึ่งคู่ |
+| `target.rs` | ตัดสินว่าปลายทางใดไปได้ |
+| `wire.rs` | แยกและสร้าง packet |
+
+ค่าใน container: `eth0` 10.0.2.100/24, gateway 10.0.2.2, MTU 65535, คิว 10000 packet
+
+**TCP**
+- container ได้คำตอบหลังปลายทางจริงรับแล้วเท่านั้น ปลายทางที่ปฏิเสธได้ RST, ไปไม่ถึงได้ ICMP และหมดเวลาไม่ได้คำตอบ
+- การปิดข้างเดียวและ reset ถูกส่งต่อทั้งสองทิศทาง
+- buffer 128 KiB ต่อทิศทาง ฝั่งที่ไม่อ่านทำให้อีกฝั่งหยุดรอ
+- ข้อมูลที่ container ส่งแล้วถูกส่งต่อให้ไม่เกิน 1 วินาทีหลัง container จบ
+
+**ขีดจำกัดต่อ container**: 512 TCP connection (เกินแล้ว container ลองใหม่เอง) และ 256 คู่ UDP (ทิ้งคู่ที่ไม่ใช้นานสุด หรือไม่ใช้เกิน 60 วินาที)
+
+**DNS**: `/etc/resolv.conf` ชี้ 10.0.2.3 ถึง 10.0.2.5 ซึ่งแทน name server ของ host ไม่เกินสามตัวตามลำดับ อ่านค่าของ host ใหม่ทุกครั้งที่เริ่มถาม จึงใช้ได้ต่อเมื่อ host เปลี่ยน network
+
+**ปลายทาง**
+
+| ปลายทาง | ผล | Docker (bridge) |
+|---|---|---|
+| 127.0.0.0/8, 0.0.0.0/8 และ network บน interface loopback ของ host เช่น 10.255.255.254 ของ WSL2 | ปฏิเสธ | ไม่ถึง host |
+| 10.0.2.0/24 ยกเว้น DNS | ปฏิเสธ | - |
+| multicast, broadcast, IPv6 | ใช้ไม่ได้ | IPv6 ขึ้นกับการตั้งค่า |
+| IP อื่นของ host และ LAN | ได้ | ได้ |
+
+รายชื่อ network ของ loopback อ่านใหม่ทุก 1 วินาที ถ้าอ่านไม่ได้ให้ปฏิเสธทุกปลายทาง
+
+**`/etc/resolv.conf` และ `/etc/hosts`**: ไฟล์จริงอยู่บน tmpfs และ mount ทับ จุด mount มาจาก lower layer ชั่วคราวชั้นบนสุด จึงไม่มีร่องรอยใน `upper/` แม้ image ไม่มีไฟล์นี้หรือมีเป็น symlink ถ้า `/etc` ของ image ไม่ใช่โฟลเดอร์ จะไม่ mount ให้
+
+**packet จาก container ไม่น่าเชื่อถือ**: packet ผิดรูป, fragment และต้นทางที่ไม่ใช่ 10.0.2.100 ถูกทิ้ง ถ้า thread ล้มเหลวหรือ panic, rocker เตือน `the network of the container has stopped` แล้ว container ทำงานต่อโดยไม่มี network และ exit code ไม่เปลี่ยน
+
+**`-p` ใน M4**: เพิ่มตัวฟัง port ของ host ใน loop เดิม แล้วเปิด connection เข้า container ด้วย `smoltcp` ส่วนที่เหลือของ `Connection` ใช้ร่วมกันได้ ยังไม่ได้สร้าง
+
 ## การ commit layer
 
 1. ลบ `/proc`, `/dev`, `/sys` ว่างที่ rocker สร้างเป็นจุด mount
@@ -122,23 +172,30 @@ image ที่ build เองไม่มี manifest เพราะ digest �
 | heredoc (M2c) | parser รู้ตำแหน่งแล้ว เหลือเก็บเนื้อหา |
 | `ONBUILD` (M2c) | parser แยกคำสั่งเดี่ยวได้ |
 | `RUN --mount` (M2d) | mount เพิ่มใน init หลัง overlay; ต้องลบจุด mount ที่สร้างเหมือน `/proc` |
-| network | เพิ่มใน init และ supervisor ที่เดียว ใช้ทั้ง `run` และ `RUN` |
+| `-p` (M4) | ดูหัวข้อ Network |
 
 ## การทดสอบ
 
 | ชุด | สิทธิ์ | ครอบคลุม |
 |---|---|---|
-| unit test | ผู้ใช้ปกติ | parser, ตัวแปร, `.dockerignore`, mode, config, การเปิดไฟล์ใน context รวมกรณี rename พร้อมกัน |
+| unit test | ผู้ใช้ปกติ | parser, ตัวแปร, `.dockerignore`, mode, config, การเปิดไฟล์ใน context รวมกรณี rename พร้อมกัน, packet สุ่มและผิดรูป, ปลายทางต้องห้าม, ขีดจำกัด |
 | `tests/pack.rs` | ผู้ใช้ปกติ | layer ไปกลับ, layer ของ build ที่ยังรัน |
-| `tests/build.rs` | user namespace | 32 กรณีจาก `tests/common/builds.rs` |
-| `tests/m2a_root.rs` | root | 32 กรณีเดิม และอีก 4 กรณี: เจ้าของไฟล์, กลุ่มเสริมจาก image, สิทธิ์ของ `RUN`, layer ตรงกับ digest |
+| `tests/build.rs` | user namespace | 31 กรณีจาก `tests/common/builds.rs` |
+| `tests/network.rs` | user namespace | 14 กรณีจาก `tests/common/network.rs` กับ server ในเครื่อง |
+| `tests/network_root.rs` | root | 14 กรณีเดิม และอีก 2 กรณี: ค่าของ host ไม่เปลี่ยน, ผู้ใช้อื่นใช้ network ได้ |
+| `tests/live_network.rs` | ใดก็ได้ และอินเทอร์เน็ต | ชุดอ้างอิงเต็ม, `apk add` และ HTTPS ไม่รันใน CI |
+| `tests/m2a_root.rs` | root | 31 กรณีเดิม และอีก 4 กรณี: เจ้าของไฟล์, กลุ่มเสริมจาก image, สิทธิ์ของ `RUN`, layer ตรงกับ digest |
 
-ยังไม่ได้ทดสอบ: disk เต็มระหว่าง build ชุดอ้างอิงใน requirement ใช้ `apk add` จึงต้องรอ REQ-011 test ใช้ชุดที่ตัดส่วนนั้นออก
+ยังไม่ได้ทดสอบ: disk เต็มระหว่าง build และ network ขณะ host เปลี่ยน network หรือใช้ VPN
 
 ## ความเสี่ยง
 
 | ความเสี่ยง | การรับมือ |
 |---|---|
+| ช่องโหว่ในตัวอ่าน packet ซึ่งรันเป็น root | Rust ที่ไม่มี `unsafe` ในส่วนนี้, test ป้อน packet สุ่ม, จับ panic |
+| บริการบน host ที่ฟังทุก IP เห็น container เป็น IP ของ host เอง | เหมือนโปรแกรมทั่วไปบน host ห้ามใช้ IP ต้นทางเป็นการยืนยันตัวตน |
+| CPU และหน่วยความจำของ thread network (buffer สูงสุดราว 128 MiB) ไม่นับใน cgroup ของ container | จำกัดจำนวน connection; ต้องพิจารณาอีกครั้งใน REQ-017 |
+| LAN ที่ใช้ 10.0.2.0/24 เข้าถึงไม่ได้ | ระบุใน readme |
 | ตัวแยก Dockerfile ต่างจาก Docker ในกรณีขอบ | ตาราง test ต่อกติกา และเทียบกับ Docker เมื่อ daemon เปิด |
 | overlayfs เก็บข้อมูลภายในที่ไม่รู้จักใน `upper/` | ลบ xattr ทั้งกลุ่ม ปิด `redirect_dir`, `metacopy` และ `index` |
 | user namespace มี UID เดียว จึงตรวจเจ้าของไฟล์ไม่ได้ | test ใน `tests/m2a_root.rs` |
