@@ -1,10 +1,12 @@
 # rocker
 
+[![CI](https://github.com/Vatthanachai/rocker/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/Vatthanachai/rocker/actions/workflows/ci.yml)
+
 Container software แบบ Docker ที่เขียนด้วย Rust ไม่มี daemon ใช้เพื่อเรียนรู้ ไม่ใช่ production
 
 ## สถานะ
 
-โค้ดของ M1 ครบแล้ว: `pull`, `run` แบบ foreground, `images`, `rmi`, `ps` และ `rm` การรันด้วยสิทธิ์ root จริงยังรอผลทดสอบ ยังไม่มี `build` และ network ใน container ดูขอบเขตใน [requirement](docs/requirements/rocker-v1.md) และการออกแบบใน [design](docs/design/rocker-m1.md)
+โค้ดของ M1 ครบแล้ว: `pull`, `run` แบบ foreground, `images`, `rmi`, `ps` และ `rm` root test ผ่าน 40/40 ทั้งบน kali-linux และ Ubuntu-24.04 และการตรวจด้วยมือผ่านครบ เมื่อ 2026-12-30 ยังไม่มี `build` และ network ใน container ดูขอบเขตใน [requirement](docs/requirements/rocker-v1.md) และการออกแบบใน [design](docs/design/rocker-m1.md)
 
 ## สิ่งที่ต้องมี
 
@@ -23,7 +25,7 @@ $CARGO_TARGET_DIR/debug/rocker --help
 
 ## ใช้งาน
 
-ทุกคำสั่งต้องใช้สิทธิ์ root ยกเว้น `--help` และ `--version` เรียกผ่าน `sudo` ด้วย path เต็มของ binary ที่ build ไว้ ตัวอย่างต่อไปนี้ยังไม่ได้ลองด้วย root จริง
+ทุกคำสั่งต้องใช้สิทธิ์ root ยกเว้น `--help` และ `--version` เรียกผ่าน `sudo` ด้วย path เต็มของ binary ที่ build ไว้ ตัวอย่าง:
 
 | คำสั่ง | ผล |
 |---|---|
@@ -61,6 +63,8 @@ $CARGO_TARGET_DIR/debug/rocker --help
 
 ## ทดสอบ
 
+GitHub Actions รัน format, clippy, test และ root test ทุกครั้งที่ push ([ci.yml](.github/workflows/ci.yml)) ยกเว้น test ที่ต่อ registry จริงใน `live_registry` ซึ่งต้องรันเอง
+
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -82,7 +86,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 - ใช้ข้อมูลในโฟลเดอร์ชั่วคราว ไม่แตะ `/var/lib/rocker` และลบเฉพาะ cgroup ที่ตัวเองสร้าง เหลือเพียงโฟลเดอร์ว่าง `/sys/fs/cgroup/rocker` ซึ่งหายเมื่อรีบูต
 - มีหนึ่งข้อที่ลองเปิดดิสก์ของ host แบบอ่านอย่างเดียวจากใน container เพื่อยืนยันว่าถูกปฏิเสธ ไม่มีข้อใดเขียนลงดิสก์ตรง
 - หนึ่งข้อใช้อินเทอร์เน็ต
-- ผลที่คาด: ผ่าน 40 ข้อ ไม่มีข้อที่ล้มเหลว ฉบับปัจจุบันยังไม่ได้รัน ฉบับก่อนหน้า (4 ข้อ) ผ่านทั้งบน kali-linux และ Ubuntu-24.04 เมื่อ 2026-12-30
+- ผลที่คาด: ผ่าน 40 ข้อ ไม่มีข้อที่ล้มเหลว ผ่านทั้งบน kali-linux และ Ubuntu-24.04 เมื่อ 2026-12-30
 
 Test ของ build ที่ต้องใช้ root มี 30 ข้อ ทำงานในโฟลเดอร์ชั่วคราวแบบเดียวกันและไม่ใช้อินเทอร์เน็ต ยังไม่ได้รัน
 

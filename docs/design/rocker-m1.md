@@ -432,11 +432,11 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 
 - ทุกคำสั่งของ M1 ผ่าน user namespace: overlay, `sysfs`, `cgroup2`, `mqueue`, การลดสิทธิ์, exit code, signal, TTY, ปิด terminal, การกู้สถานะ และรัน 5 container พร้อมกัน
 
-ยังไม่พิสูจน์จนกว่าผู้ใช้จะรัน `tests/m1_root.rs` ฉบับปัจจุบันด้วย root:
+ผู้ใช้รัน `tests/m1_root.rs` ด้วย root เมื่อ 2026-12-30 ผ่าน 40/40 ทั้งบน kali-linux และ Ubuntu-24.04:
 
 - `CLONE_INTO_CGROUP`, `cgroup.kill`, `rm -f`, การสร้าง device, `nodev` กับ device จริง, `-u` ที่ไม่ใช่ root, `/proc/sys` อ่านอย่างเดียวเมื่อเป็น root จริง และการรัน Alpine
 
-ต้องตรวจด้วยมือ:
+ผู้ใช้ตรวจด้วยมือเมื่อ 2026-12-30 ผ่านครบ:
 
 - ใช้ shell โต้ตอบผ่าน `sudo` ใน terminal จริง, ปิดหน้าต่าง terminal และ `wsl --shutdown`
 
