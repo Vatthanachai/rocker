@@ -436,7 +436,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 
 - `CLONE_INTO_CGROUP`, `cgroup.kill`, `rm -f`, การสร้าง device, `nodev` กับ device จริง, `-u` ที่ไม่ใช่ root, `/proc/sys` อ่านอย่างเดียวเมื่อเป็น root จริง และการรัน Alpine
 
-ต้องตรวจด้วยมือ (ยังไม่ได้รับผล):
+ผู้ใช้ตรวจด้วยมือเมื่อ 2026-12-30 ผ่านครบ:
 
 - ใช้ shell โต้ตอบผ่าน `sudo` ใน terminal จริง, ปิดหน้าต่าง terminal และ `wsl --shutdown`
 
