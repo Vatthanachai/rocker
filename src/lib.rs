@@ -7,6 +7,7 @@ compile_error!("rocker runs on Linux only; on Windows, build and run it inside W
 
 pub mod cli;
 pub mod digest;
+pub mod dockerfile;
 pub mod engine;
 mod error;
 pub mod image;
