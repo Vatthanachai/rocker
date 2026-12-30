@@ -1,6 +1,7 @@
 //! Builds the file system a container sees. Runs inside its mount namespace,
 //! while the host is still visible.
 
+use std::ffi::CStr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
@@ -251,6 +252,21 @@ fn mount_dev(root: BorrowedFd<'_>, privilege: Privilege) -> Result<()> {
     Ok(())
 }
 
+/// Makes a terminal available as `/dev/console`. Works on the root of this
+/// process, after [`enter`].
+pub(super) fn add_console(terminal: &CStr) -> rustix::io::Result<()> {
+    let mount = clone_mount(CWD, terminal)?;
+    let mode = Mode::from_raw_mode(0o600);
+    rustix::fs::mknodat(CWD, "/dev/console", FileType::RegularFile, mode, 0)?;
+    rustix::mount::move_mount(
+        mount,
+        "",
+        CWD,
+        "/dev/console",
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+    )
+}
+
 fn create_device(
     dev: BorrowedFd<'_>,
     name: &str,
@@ -279,7 +295,7 @@ fn create_device(
 }
 
 /// Copy of the mount that contains `path`, showing only `path`.
-fn clone_mount(directory: BorrowedFd<'_>, path: &str) -> rustix::io::Result<OwnedFd> {
+fn clone_mount(directory: BorrowedFd<'_>, path: &CStr) -> rustix::io::Result<OwnedFd> {
     let mut flags = OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC;
     if path.is_empty() {
         flags |= OpenTreeFlags::AT_EMPTY_PATH;
@@ -300,7 +316,7 @@ fn make_read_only(root: BorrowedFd<'_>, path: &str) -> Result<()> {
         return Ok(());
     };
     let remount = || -> std::io::Result<()> {
-        let copy = clone_mount(target.as_fd(), "")?;
+        let copy = clone_mount(target.as_fd(), c"")?;
         sys::set_read_only(copy.as_fd())?;
         Ok(attach(copy.as_fd(), target.as_fd())?)
     };
@@ -320,7 +336,7 @@ fn hide(root: BorrowedFd<'_>, path: &str) -> Result<()> {
                 DEFAULT_ATTRIBUTES | MountAttrFlags::MOUNT_ATTR_RDONLY,
             )?
         } else {
-            clone_mount(open_inside(root, "dev")?.as_fd(), "null")?
+            clone_mount(open_inside(root, "dev")?.as_fd(), c"null")?
         };
         attach(mount.as_fd(), target.as_fd())
     };

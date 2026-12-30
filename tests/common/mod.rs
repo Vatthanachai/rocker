@@ -5,6 +5,7 @@ pub mod container;
 pub mod layer;
 pub mod registry;
 pub mod scenarios;
+pub mod terminal;
 
 use rocker::Privilege;
 use rocker::digest::Digest;

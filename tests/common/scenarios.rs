@@ -6,11 +6,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::Signal;
+use rustix::termios::LocalModes;
 use serde_json::json;
 
 use super::container::{Rocker, eventually};
 use super::layer::{Layer, header};
 use super::list;
+use super::terminal::Session;
 
 /// Turns every scenario into a test with the given attribute.
 macro_rules! test_scenarios {
@@ -30,6 +32,11 @@ macro_rules! test_scenarios {
             a_signal_reaches_the_command,
             a_hangup_ends_the_container,
             the_container_dies_with_its_supervisor,
+            a_shell_can_be_used_in_a_terminal,
+            the_terminal_is_restored_after_a_kill,
+            a_terminal_needs_a_terminal,
+            closing_the_terminal_ends_the_container,
+            a_hangup_is_noticed_without_a_signal,
             containers_are_listed_and_removed,
             shared_layers_survive_the_removal_of_an_image,
             abandoned_containers_are_recovered,
@@ -362,6 +369,125 @@ fn pid_of(argument: &str) -> Option<i32> {
         let pid = entry.file_name().to_str()?.parse().ok()?;
         (command == wanted.as_bytes()).then_some(pid)
     })
+}
+
+/// AC-002-10
+pub fn a_shell_can_be_used_in_a_terminal(rocker: &Rocker) {
+    let image = rocker.tools();
+    let mut session = Session::start(rocker, &["run", "--rm", "-it", &image, "sh"]);
+    session.type_text("echo sum-$((20+3))\n");
+    session.expect("sum-23");
+    let during = session.attributes();
+    assert!(
+        !during
+            .local_modes
+            .contains(LocalModes::ICANON | LocalModes::ISIG)
+    );
+    session.type_text("[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo $TERM-$$; stty size\n");
+    session.expect("xterm-1\r\n");
+    session.expect("30 100\r\n");
+    session.resize(40, 120);
+    // The size arrives with a signal, a moment later.
+    session.type_text("while [ \"$(stty size)\" != '40 120' ]; do sleep 0.05; done; echo big-$?\n");
+    session.expect("big-0");
+    // Ctrl-C belongs to the program in the container.
+    session.type_text("echo wait-$((1+1)); sleep 60\n");
+    session.expect("wait-2");
+    thread::sleep(Duration::from_millis(200));
+    session.type_text("\x03");
+    session.type_text("echo after-$((2+2)); echo on-console-$((3+3)) > /dev/console\n");
+    session.expect("after-4");
+    session.expect("on-console-6");
+    session.type_text("exit 5\n");
+    assert_eq!(session.wait(Duration::from_secs(5)), Some(5));
+    let (before, after) = (&session.original, session.attributes());
+    assert_eq!(after.local_modes, before.local_modes);
+    assert_eq!(after.input_modes, before.input_modes);
+    assert_eq!(after.output_modes, before.output_modes);
+    assert_eq!(after.control_modes, before.control_modes);
+    assert!(rocker.containers().is_empty());
+}
+
+/// The terminal has to work again after a container that ended badly.
+pub fn the_terminal_is_restored_after_a_kill(rocker: &Rocker) {
+    let image = rocker.tools();
+    let mut session = Session::start(
+        rocker,
+        &["run", "--rm", "-it", &image, "sh", "-c", STUBBORN],
+    );
+    session.expect("ready");
+    let pid = rustix::process::Pid::from_child(&session.child);
+    for _ in 0..3 {
+        rustix::process::kill_process(pid, Signal::TERM).unwrap();
+        // Signals of the same kind are merged until they are received.
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(session.wait(Duration::from_secs(2)), Some(137));
+    assert_eq!(
+        session.attributes().local_modes,
+        session.original.local_modes
+    );
+
+    // A command that does not start must not leave it changed either.
+    let mut session = Session::start(rocker, &["run", "--rm", "-it", &image, "nope"]);
+    assert_eq!(session.wait(Duration::from_secs(5)), Some(127));
+    assert_eq!(
+        session.attributes().local_modes,
+        session.original.local_modes
+    );
+}
+
+pub fn a_terminal_needs_a_terminal(rocker: &Rocker) {
+    let image = rocker.tools();
+    let ran = rocker.rocker(&["run", "-it", &image, "sh"]);
+    assert_eq!(ran.code, Some(125), "{ran:?}");
+    assert!(ran.stderr.contains("terminal"), "{ran:?}");
+    assert!(rocker.containers().is_empty());
+    // Output alone may go anywhere.
+    let script = "[ -t 1 ] && [ -t 0 ] && echo yes >&2";
+    let ran = rocker.rocker(&["run", "--rm", "-t", &image, "sh", "-c", script]);
+    assert_eq!(ran.ok(), "yes\r\n");
+}
+
+/// AC-002-13
+pub fn closing_the_terminal_ends_the_container(rocker: &Rocker) {
+    let image = rocker.tools();
+    // At the same time, because both have to wait for the time limit.
+    let mut sessions = [&["-it"][..], &[]].map(|options| {
+        let args = [&["run"], options, &[&image, "sh", "-c", STUBBORN]].concat();
+        let session = Session::start(rocker, &args);
+        session.expect("ready");
+        session
+    });
+    for session in &mut sessions {
+        session.close();
+    }
+    let start = Instant::now();
+    for session in &mut sessions {
+        let left = Duration::from_secs(12).saturating_sub(start.elapsed());
+        session.wait(left);
+    }
+    assert!(
+        start.elapsed() > Duration::from_secs(9),
+        "SIGHUP was not ignored"
+    );
+    let ids = rocker.containers();
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        assert_eq!(rocker.state(&id)["status"], "exited");
+    }
+}
+
+/// `sudo` can stand between the terminal and rocker without passing on the
+/// signal, which then only shows as a terminal that is gone.
+pub fn a_hangup_is_noticed_without_a_signal(rocker: &Rocker) {
+    let image = rocker.tools();
+    let script = "trap 'exit 6' HUP; echo ready; while :; do sleep 60 & wait; done";
+    let args = ["run", "--rm", &image, "sh", "-c", script];
+    let mut session = Session::start_without_signals(rocker, &args);
+    session.expect("ready");
+    session.close();
+    eventually("the container ends", || rocker.containers().is_empty());
 }
 
 /// AC-003-2, AC-003-3, AC-003-7 and AC-004-4

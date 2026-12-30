@@ -16,6 +16,7 @@ use rustix::process::{Signal, WaitId, WaitIdOptions};
 
 use super::cgroup::Cgroup;
 use super::channel::{self, Answer, StartFailure, SupervisorChannel};
+use super::terminal::{self, RawMode};
 use super::{Context, INIT_COMMAND, InitSpec, RuntimeError};
 use crate::Privilege;
 use crate::sys::{self, SignalFd};
@@ -41,9 +42,10 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub struct Supervisor {
     signals: SignalFd,
-    /// Terminal of the user, if there is one. Watched because a program in
-    /// between, such as `sudo`, may not pass on SIGHUP.
+    /// Terminal of the user, if there is one.
     terminal: Option<OwnedFd>,
+    /// Whether the container ends when the terminal is closed.
+    follows_terminal: bool,
 }
 
 impl Supervisor {
@@ -58,26 +60,13 @@ impl Supervisor {
         let wanted: Vec<Signal> = FORWARDED
             .into_iter()
             .filter(|signal| !sys::is_ignored(*signal))
+            .chain([Signal::WINCH])
             .collect();
-        // `nohup` means that the container should survive the terminal.
-        let terminal = if wanted.contains(&Signal::HUP) {
-            let candidates = [
-                rustix::stdio::stdin(),
-                rustix::stdio::stdout(),
-                rustix::stdio::stderr(),
-            ];
-            candidates
-                .into_iter()
-                .find(|fd| rustix::termios::isatty(fd))
-                .map(|fd| fd.try_clone_to_owned())
-                .transpose()
-                .context("open the terminal")?
-        } else {
-            None
-        };
         Ok(Self {
+            // `nohup` means that the container should survive the terminal.
+            follows_terminal: wanted.contains(&Signal::HUP),
             signals: SignalFd::new(&wanted).context("receive signals")?,
-            terminal,
+            terminal: terminal::find().context("open the terminal")?,
         })
     }
 
@@ -90,20 +79,12 @@ impl Supervisor {
     /// Fails if the container could not be prepared. Nothing is left running
     /// then.
     pub fn prepare(&self, id: &str, spec: &InitSpec) -> Result<Prepared<'_>, RuntimeError> {
+        check_terminal(spec.stdin, spec.tty)?;
         let cgroup = match spec.privilege {
             Privilege::Root => Some(Cgroup::create(id)?),
             Privilege::Unprivileged => None,
         };
-        let pipe = || rustix::pipe::pipe_with(PipeFlags::CLOEXEC).context("create a pipe");
-        let (output, their_output) = pipe()?;
-        let (errors, their_errors) = pipe()?;
-        let (input, their_input) = if spec.stdin {
-            let (theirs, ours) = pipe()?;
-            (Some(ours), theirs)
-        } else {
-            let null = File::open("/dev/null").context("open /dev/null")?;
-            (None, null.into())
-        };
+        let (streams, theirs) = Streams::create(spec)?;
         let (mut channel, their_channel) = channel::pair().context("create a socket")?;
         let exe = own_executable().context("open the rocker executable")?;
         let argv = ["rocker", INIT_COMMAND].map(|text| CString::new(text).unwrap_or_default());
@@ -111,11 +92,7 @@ impl Supervisor {
         let pidfd = sys::spawn(&sys::Spawn {
             exe: exe.as_fd(),
             argv: &argv,
-            stdio: [
-                their_input.as_fd(),
-                their_output.as_fd(),
-                their_errors.as_fd(),
-            ],
+            stdio: [theirs[0].as_fd(), theirs[1].as_fd(), theirs[2].as_fd()],
             channel: their_channel.as_fd(),
             cgroup: cgroup.as_ref().map(AsFd::as_fd),
         })
@@ -127,12 +104,22 @@ impl Supervisor {
         };
         // As long as these are open here, nobody would notice the end of the
         // container.
-        drop((their_input, their_output, their_errors, their_channel));
+        drop((theirs, their_channel));
 
         // A failure to send means that init is gone, which the answer tells too.
         let _ = channel.send_spec(spec);
-        match channel.answer().context("prepare the container")? {
-            Answer::Ready => {}
+        let streams = match channel.answer().context("prepare the container")? {
+            Answer::Ready(None) => streams,
+            Answer::Ready(Some(controller)) => {
+                // Known to the command from its very first moment.
+                if let Some(terminal) = &self.terminal {
+                    terminal::copy_size(terminal, &controller);
+                }
+                Streams::Terminal {
+                    controller,
+                    input: spec.stdin,
+                }
+            }
             Answer::Failed(error) => {
                 return Err(RuntimeError::Start {
                     kind: error.kind,
@@ -145,15 +132,51 @@ impl Supervisor {
                     message: "the container process stopped before it was ready".to_owned(),
                 });
             }
-        }
+        };
         Ok(Prepared {
             supervisor: self,
             process,
             channel,
+            streams,
+        })
+    }
+}
+
+/// Our side of stdin, stdout and stderr of a container.
+#[derive(Debug)]
+enum Streams {
+    Pipes {
+        input: Option<OwnedFd>,
+        output: OwnedFd,
+        errors: OwnedFd,
+    },
+    Terminal {
+        controller: OwnedFd,
+        /// Whether to pass on what the user types.
+        input: bool,
+    },
+}
+
+impl Streams {
+    /// Returns our side and the side of the container. A terminal is created by
+    /// the container itself, so until then this only makes pipes.
+    fn create(spec: &InitSpec) -> Result<(Self, [OwnedFd; 3]), RuntimeError> {
+        let pipe = || rustix::pipe::pipe_with(PipeFlags::CLOEXEC).context("create a pipe");
+        let (output, their_output) = pipe()?;
+        let (errors, their_errors) = pipe()?;
+        let (input, their_input) = if spec.stdin && !spec.tty {
+            let (theirs, ours) = pipe()?;
+            (Some(ours), theirs)
+        } else {
+            let null = File::open("/dev/null").context("open /dev/null")?;
+            (None, null.into())
+        };
+        let ours = Self::Pipes {
             input,
             output,
             errors,
-        })
+        };
+        Ok((ours, [their_input, their_output, their_errors]))
     }
 }
 
@@ -164,10 +187,7 @@ pub struct Prepared<'a> {
     supervisor: &'a Supervisor,
     process: Process,
     channel: SupervisorChannel,
-    /// Our ends of the pipes of the container.
-    input: Option<OwnedFd>,
-    output: OwnedFd,
-    errors: OwnedFd,
+    streams: Streams,
 }
 
 impl<'a> Prepared<'a> {
@@ -185,28 +205,75 @@ impl<'a> Prepared<'a> {
             });
         }
 
-        let (done, finished) = mpsc::channel();
-        if let Some(input) = self.input {
+        let (raw_mode, input, outputs, controller) = match self.streams {
+            Streams::Pipes {
+                input,
+                output,
+                errors,
+            } => {
+                let outputs = vec![
+                    (output, clone(rustix::stdio::stdout())?),
+                    (errors, clone(rustix::stdio::stderr())?),
+                ];
+                (None, input, outputs, None)
+            }
+            Streams::Terminal { controller, input } => {
+                let raw_mode = if input {
+                    let terminal = clone(rustix::stdio::stdin())?;
+                    Some(RawMode::enable(terminal).context("prepare the terminal")?)
+                } else {
+                    None
+                };
+                let input = input.then(|| clone(controller.as_fd())).transpose()?;
+                let output = clone(controller.as_fd())?;
+                let outputs = vec![(output, clone(rustix::stdio::stdout())?)];
+                (raw_mode, input, outputs, Some(controller))
+            }
+        };
+
+        if let Some(input) = input {
             let source = clone(rustix::stdio::stdin())?;
             // Not waited for: it may be blocked until the user types something.
             thread::spawn(move || copy(source, input));
         }
-        for (source, target) in [
-            (self.output, clone(rustix::stdio::stdout())?),
-            (self.errors, clone(rustix::stdio::stderr())?),
-        ] {
+        let (done, finished) = mpsc::channel();
+        let (unwritable, notify) =
+            rustix::pipe::pipe_with(PipeFlags::CLOEXEC).context("create a pipe")?;
+        let open_outputs = outputs.len();
+        for (source, target) in outputs {
             let done: Sender<()> = done.clone();
+            let notify = clone(notify.as_fd())?;
             thread::spawn(move || {
-                copy(source, target);
+                if copy(source, target) == CopyEnd::TargetClosed {
+                    let _ = rustix::io::write(&notify, &[0]);
+                }
                 let _ = done.send(());
             });
         }
         Ok(Running {
             supervisor: self.supervisor,
             process: self.process,
-            output: finished,
+            raw_mode,
+            // A pipe is closed together with its reader, which tells the
+            // container. Its terminal stays open, so it has to be told.
+            unwritable: controller.is_some().then_some(unwritable),
+            controller,
+            open_outputs,
+            finished,
         })
     }
+}
+
+/// Checks that a container with this input can use the terminal of the user.
+///
+/// # Errors
+///
+/// Fails if it needs a terminal to read from and stdin is none.
+pub fn check_terminal(stdin: bool, tty: bool) -> Result<(), RuntimeError> {
+    if stdin && tty && !rustix::termios::isatty(rustix::stdio::stdin()) {
+        return Err(RuntimeError::NoTerminal);
+    }
+    Ok(())
 }
 
 /// A read-only view of this program. A container can reach the program that
@@ -227,21 +294,28 @@ fn clone(fd: BorrowedFd<'_>) -> Result<OwnedFd, RuntimeError> {
 
 /// Copies until one side is closed. Closing the other side then tells the
 /// container, for example when the output goes to `head`.
-fn copy(source: OwnedFd, target: OwnedFd) {
+fn copy(source: OwnedFd, target: OwnedFd) -> CopyEnd {
     let (mut source, mut target) = (File::from(source), File::from(target));
     let mut buffer = vec![0; 64 * 1024];
     loop {
         match source.read(&mut buffer) {
-            Ok(0) => return,
+            Ok(0) => return CopyEnd::SourceClosed,
             Ok(length) => {
                 if target.write_all(&buffer[..length]).is_err() {
-                    return;
+                    return CopyEnd::TargetClosed;
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return,
+            // This is how a terminal reports that nobody uses it anymore.
+            Err(_) => return CopyEnd::SourceClosed,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyEnd {
+    SourceClosed,
+    TargetClosed,
 }
 
 /// The main process of a container and everything it has started.
@@ -312,8 +386,15 @@ impl Drop for Process {
 pub struct Running<'a> {
     supervisor: &'a Supervisor,
     process: Process,
+    /// Set while the terminal of the user is in raw mode.
+    raw_mode: Option<RawMode>,
+    /// Controlling side of the terminal of the container.
+    controller: Option<OwnedFd>,
+    /// Becomes readable when the output of that terminal cannot be written.
+    unwritable: Option<OwnedFd>,
+    open_outputs: usize,
     /// Gets one message for each output stream that has ended.
-    output: Receiver<()>,
+    finished: Receiver<()>,
 }
 
 impl Running<'_> {
@@ -325,7 +406,11 @@ impl Running<'_> {
     /// Fails if the container cannot be watched any longer.
     pub fn wait(&mut self) -> Result<u8, RuntimeError> {
         let supervisor = self.supervisor;
-        let mut terminal = supervisor.terminal.as_ref();
+        let terminal = supervisor.terminal.as_ref();
+        // Watched because a program in between, such as `sudo`, may not pass on
+        // SIGHUP.
+        let mut watched = terminal.filter(|_| supervisor.follows_terminal);
+        let mut unwritable = self.unwritable.take();
         let mut stop_requests = 0;
         let mut kill_at: Option<Instant> = None;
         let mut killed = false;
@@ -335,7 +420,9 @@ impl Running<'_> {
                 PollFd::new(&supervisor.signals, PollFlags::IN),
             ];
             // Asks for nothing, but a hangup is always reported.
-            fds.extend(terminal.map(|fd| PollFd::new(fd, PollFlags::empty())));
+            let nothing = PollFlags::empty();
+            fds.extend(watched.map(|fd| PollFd::new(fd, nothing)));
+            fds.extend(unwritable.iter().map(|fd| PollFd::new(fd, PollFlags::IN)));
             let timeout = kill_at.map(|at| {
                 // Rounded up, so that the time has passed after waking up.
                 let left = at.saturating_duration_since(Instant::now());
@@ -366,12 +453,23 @@ impl Running<'_> {
                             self.process.signal(signal);
                         }
                     }
+                    Signal::WINCH => {
+                        if let (Some(from), Some(to)) = (terminal, &self.controller) {
+                            terminal::copy_size(from, to);
+                        }
+                    }
                     other => self.process.signal(other),
                 }
             }
-            if events.get(2).is_some_and(|events| !events.is_empty()) {
-                terminal = None;
+            let mut extra = events[2..].iter();
+            if watched.is_some() && extra.next().is_some_and(|events| !events.is_empty()) {
+                watched = None;
                 hung_up = true;
+            }
+            if let Some(events) = extra.next().filter(|events| !events.is_empty()) {
+                // Closed without data if the container has given up its terminal.
+                hung_up |= events.contains(PollFlags::IN);
+                unwritable = None;
             }
             if hung_up {
                 self.process.signal(Signal::HUP);
@@ -385,15 +483,16 @@ impl Running<'_> {
         }
 
         let code = self.process.reap()?;
-        // Everything in the container is dead, so both streams end by themselves
+        // Everything in the container is dead, so the streams end by themselves
         // unless the reader on this side is stuck.
-        for _ in 0..2 {
+        for _ in 0..self.open_outputs {
             if killed {
-                let _ = self.output.recv_timeout(OUTPUT_GRACE);
+                let _ = self.finished.recv_timeout(OUTPUT_GRACE);
             } else {
-                let _ = self.output.recv();
+                let _ = self.finished.recv();
             }
         }
+        self.raw_mode = None;
         Ok(code)
     }
 

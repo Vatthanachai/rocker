@@ -7,6 +7,7 @@ mod init;
 mod preflight;
 mod rootfs;
 mod supervisor;
+mod terminal;
 mod user;
 
 use std::io;
@@ -19,7 +20,7 @@ pub use cgroup::{kill_container, remove_cgroup};
 pub use channel::StartFailure;
 pub use init::main as init_main;
 pub use preflight::{Host, HostError};
-pub use supervisor::{Prepared, Running, Supervisor};
+pub use supervisor::{Prepared, Running, Supervisor, check_terminal};
 
 use crate::Privilege;
 
@@ -46,6 +47,8 @@ pub struct InitSpec {
     pub user: String,
     /// Pass on stdin. Otherwise the container reads from `/dev/null`.
     pub stdin: bool,
+    /// Give the container its own terminal instead of pipes.
+    pub tty: bool,
 }
 
 /// Why a container could not be run.
@@ -53,6 +56,8 @@ pub struct InitSpec {
 pub enum RuntimeError {
     #[error(transparent)]
     Host(#[from] HostError),
+    #[error("the standard input is not a terminal, so -i and -t cannot be combined")]
+    NoTerminal,
     #[error("{message}")]
     Start { kind: StartFailure, message: String },
     #[error("{action}: {source}")]

@@ -4,11 +4,13 @@ use std::convert::Infallible;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::process::ExitCode;
 
 use rustix::fs::Mode;
 use rustix::process::{Gid, Signal, Uid};
+use rustix::pty::OpenptFlags;
 use rustix::thread::{CapabilitySet, CapabilitySets};
 
 use super::channel::{InitChannel, InitError, StartFailure};
@@ -63,7 +65,12 @@ fn start(channel: &mut InitChannel) -> Result<Infallible, InitError> {
     rustix::system::sethostname(spec.hostname.as_bytes())
         .map_err(|e| InitError::setup("set the host name", &e.into()))?;
     rootfs::enter(&spec)?;
-    if !spec.stdin {
+    let terminal = if spec.tty {
+        Some(open_terminal().map_err(setup("open a terminal"))?)
+    } else {
+        None
+    };
+    if !spec.stdin && !spec.tty {
         // From here and not from the host, whose device could be changed through
         // it.
         File::open("/dev/null")
@@ -73,7 +80,7 @@ fn start(channel: &mut InitChannel) -> Result<Infallible, InitError> {
 
     let user = find_user(&spec.user)?;
     enter_working_dir(&spec.working_dir).map_err(setup(&format!("enter {}", spec.working_dir)))?;
-    give_stdio_to(&user, spec.stdin).map_err(setup("change the owner of the output"))?;
+    give_stdio_to(&user, &spec).map_err(setup("change the owner of the output"))?;
     drop_privileges(&user, spec.privilege).map_err(setup("drop privileges"))?;
 
     // Changing the user resets this, so it has to come late.
@@ -81,9 +88,24 @@ fn start(channel: &mut InitChannel) -> Result<Infallible, InitError> {
         .map_err(|e| InitError::setup("follow the supervisor", &e.into()))?;
     // Also notices a supervisor that died before the line above.
     channel
-        .wait_for_go()
+        .wait_for_go(terminal)
         .map_err(setup("wait for the supervisor"))?;
     Err(execute(&spec, &user))
+}
+
+/// Creates a terminal of the container, makes it the one of this session and
+/// returns its controlling side.
+fn open_terminal() -> io::Result<OwnedFd> {
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let controller = rustix::pty::openpt(flags)?;
+    rustix::pty::unlockpt(&controller)?;
+    let terminal = rustix::pty::ioctl_tiocgptpeer(&controller, flags)?;
+    rustix::process::ioctl_tiocsctty(&terminal)?;
+    rustix::stdio::dup2_stdin(&terminal)?;
+    rustix::stdio::dup2_stdout(&terminal)?;
+    rustix::stdio::dup2_stderr(&terminal)?;
+    rootfs::add_console(&rustix::pty::ptsname(&controller, Vec::new())?)?;
+    Ok(controller)
 }
 
 fn find_user(user: &str) -> Result<User, InitError> {
@@ -108,11 +130,14 @@ fn enter_working_dir(path: &str) -> io::Result<()> {
     std::env::current_dir().map(drop)
 }
 
-/// Lets the user open `/dev/stdout`, which needs access to the pipe behind it.
-fn give_stdio_to(user: &User, stdin: bool) -> io::Result<()> {
-    let (uid, gid) = (Uid::from_raw(user.uid), Gid::from_raw(user.gid));
-    let own = |fd: std::os::fd::BorrowedFd<'_>| rustix::fs::fchown(fd, Some(uid), Some(gid));
-    if stdin {
+/// Lets the user open `/dev/stdout`, which needs access to what is behind it.
+fn give_stdio_to(user: &User, spec: &InitSpec) -> io::Result<()> {
+    let uid = Uid::from_raw(user.uid);
+    // Terminals stay in the group tty.
+    let gid = (!spec.tty).then(|| Gid::from_raw(user.gid));
+    let own = |fd: BorrowedFd<'_>| rustix::fs::fchown(fd, Some(uid), gid);
+    // Without one of these it is /dev/null, which belongs to root.
+    if spec.stdin || spec.tty {
         own(rustix::stdio::stdin())?;
     }
     own(rustix::stdio::stdout())?;

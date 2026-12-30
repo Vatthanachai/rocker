@@ -9,7 +9,7 @@ use crate::Privilege;
 use crate::error::Error;
 use crate::reference::Reference;
 use crate::registry::Client;
-use crate::runtime::{Host, InitSpec, Supervisor};
+use crate::runtime::{self, Host, InitSpec, Supervisor};
 use crate::store::{
     ContainerConfig, ContainerState, OwnedContainer, Status, Store, StoreLock, new_id,
 };
@@ -24,6 +24,8 @@ pub struct RunOptions {
     pub overrides: Overrides,
     /// Pass stdin to the container.
     pub stdin: bool,
+    /// Give the container a terminal.
+    pub tty: bool,
     /// Remove the container when it has ended.
     pub auto_remove: bool,
 }
@@ -53,6 +55,7 @@ pub fn run(
     events: &mut dyn FnMut(RunEvent<'_>),
 ) -> Result<u8, Error> {
     host.check()?;
+    runtime::check_terminal(options.stdin, options.tty)?;
     if let Some(name) = &options.name {
         names::check(name)?;
     }
@@ -129,7 +132,13 @@ fn configure(
         .unwrap_or_default()
         .run_defaults();
     let host_env = |name: &str| std::env::var(name).ok();
-    let settings = settings::combine(defaults, &options.overrides, &hostname, false, host_env)?;
+    let settings = settings::combine(
+        defaults,
+        &options.overrides,
+        &hostname,
+        options.tty,
+        host_env,
+    )?;
     Ok(ContainerConfig {
         id,
         name,
@@ -141,7 +150,7 @@ fn configure(
         working_dir: settings.working_dir,
         user: settings.user,
         hostname,
-        tty: false,
+        tty: options.tty,
         stdin: options.stdin,
         auto_remove: options.auto_remove,
         created_at: jiff::Timestamp::now(),
@@ -169,6 +178,7 @@ fn supervise(
         working_dir: config.working_dir.clone(),
         user: config.user.clone(),
         stdin: config.stdin,
+        tty: config.tty,
     };
     let prepared = supervisor.prepare(&config.id, &spec)?;
     let mut state = ContainerState {

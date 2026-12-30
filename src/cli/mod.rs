@@ -86,6 +86,9 @@ struct RunArgs {
     /// Pass stdin to the container
     #[arg(short, long)]
     interactive: bool,
+    /// Give the container a terminal
+    #[arg(short, long)]
+    tty: bool,
     /// Image name or ID
     image: String,
     /// Command and arguments. Everything after the image belongs to it
@@ -167,6 +170,7 @@ fn execute(command: Command, privilege: Privilege) -> Result<ExitCode, Error> {
                     user: args.user,
                 },
                 stdin: args.interactive,
+                tty: args.tty,
                 auto_remove: args.rm,
             };
             // Stdout belongs to the container.
