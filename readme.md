@@ -35,6 +35,20 @@ $CARGO_TARGET_DIR/debug/rocker --help
 
 `rocker run` จบด้วย exit code ของคำสั่งใน container หรือ 125 เมื่อ rocker เองล้มเหลว, 126 เมื่อเรียกคำสั่งไม่ได้ และ 127 เมื่อไม่พบคำสั่ง
 
+### Build image
+
+| คำสั่ง | ผล |
+|---|---|
+| `rocker build -t app:1 .` | build จาก `Dockerfile` ในโฟลเดอร์ปัจจุบัน |
+| `rocker build -t app:1 -f other/Dockerfile --build-arg V=2 .` | ใช้ Dockerfile อื่นและกำหนดค่า `ARG` |
+| `rocker inspect app:1` | ดูข้อมูลของ image หรือ container เป็น JSON |
+
+- ทดสอบแล้วใน user namespace ยังไม่ได้ลองด้วย root จริง
+- `RUN` ยังไม่มี network จึงติดตั้ง package ไม่ได้
+- ยังไม่รองรับ: หลาย stage, `FROM scratch`, `ADD`, `ONBUILD`, heredoc และ `RUN --mount` rocker แจ้งทุกจุดพร้อมเลขบรรทัดก่อนเริ่ม build
+- ยังไม่มี cache ทุกขั้นทำใหม่ทุกครั้ง
+- `HEALTHCHECK` และ `VOLUME` ถูกบันทึกลง image แต่ยังไม่มีผลตอนรัน
+
 ข้อมูลอยู่ที่ `/var/lib/rocker` เปลี่ยนได้ด้วย environment `ROCKER_ROOT` ซึ่งต้องไม่อยู่บน drive ของ Windows
 
 ### ต่างจาก Docker
@@ -69,5 +83,11 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 - มีหนึ่งข้อที่ลองเปิดดิสก์ของ host แบบอ่านอย่างเดียวจากใน container เพื่อยืนยันว่าถูกปฏิเสธ ไม่มีข้อใดเขียนลงดิสก์ตรง
 - หนึ่งข้อใช้อินเทอร์เน็ต
 - ผลที่คาด: ผ่าน 40 ข้อ ไม่มีข้อที่ล้มเหลว ฉบับปัจจุบันยังไม่ได้รัน ฉบับก่อนหน้า (4 ข้อ) ผ่านทั้งบน kali-linux และ Ubuntu-24.04 เมื่อ 2026-12-30
+
+Test ของ build ที่ต้องใช้ root มี 30 ข้อ ทำงานในโฟลเดอร์ชั่วคราวแบบเดียวกันและไม่ใช้อินเทอร์เน็ต ยังไม่ได้รัน
+
+```bash
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m2a_root -- --ignored
+```
 
 `rocker-userns` เป็น binary สำหรับ test เท่านั้น

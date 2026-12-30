@@ -4,7 +4,7 @@
 อัปเดตล่าสุด: 2026-12-30
 อ้างอิง: [requirement](../requirements/rocker-v1.md) REQ-006, 007, 008, 010, 011, 025 และ AC-018-3, [design M1](rocker-m1.md), [ADR-0004](../adr/0004-container-network.md)
 
-ความคืบหน้า: ทุกส่วนยกเว้น REQ-011 กำลังเขียน REQ-011 รอผู้ใช้เลือกใน ADR-0004 จนกว่าจะถึงตอนนั้น `RUN` ไม่มี network
+ความคืบหน้า: เขียนโค้ดแล้วทุกส่วนยกเว้น REQ-011 ซึ่งรอผู้ใช้เลือกใน ADR-0004 จนกว่าจะถึงตอนนั้น `RUN` ไม่มี network
 
 ## ภาพรวม
 
@@ -26,9 +26,12 @@ flowchart LR
 |---|---|
 | `dockerfile` | แยกบรรทัด คำสั่ง flag และตัวแปร ไม่แตะดิสก์ |
 | `context` | `.dockerignore`, wildcard, symlink, รายชื่อไฟล์ที่จะคัดลอก |
-| `engine::build` | ลำดับขั้น ตัวแปร และ config ของ image |
+| `engine::stage` | ตัวแปรและ config ของ image ไม่แตะดิสก์ |
+| `engine::build` | หา base image รันแต่ละขั้น และบันทึก image |
+| `engine::inspect` | ข้อมูลของ container และ image เป็น JSON |
 | `runtime::files` | คัดลอกไฟล์และสร้างโฟลเดอร์ภายใน container |
-| `store::pack` | เปลี่ยน `upper/` เป็น layer |
+| `store::build` | พื้นที่ชั่วคราวของ build และ layer ที่กำลังใช้ |
+| `store::pack` | เปลี่ยน `upper/` เป็น tar เพื่อคิด diffID |
 
 ## Parser
 
@@ -73,7 +76,7 @@ flowchart LR
 - **`COPY`, `WORKDIR`**: init ทำงานใน namespace เดียวกันแต่ไม่ `execve` เปิด fd ของ context ก่อน `pivot_root` แล้วเขียนไฟล์หลัง `pivot_root` และหลังลดสิทธิ์ symlink ของ image จึงพาไปเขียนบน host ไม่ได้ ไม่ mount `/proc`, `/dev` และ `/sys` เพราะ `COPY` ต้องเขียนลง image
 - **คำสั่งอื่น**: แก้ config อย่างเดียว
 
-กติกาของ `COPY`: ต้นทางที่เป็นโฟลเดอร์คัดลอกเนื้อหา, ปลายทางที่ลงท้าย `/` หรือเป็นโฟลเดอร์อยู่แล้วรับไฟล์ไว้ข้างใน, โฟลเดอร์เดิมคง mode และเจ้าของ, ไฟล์เดิมถูกแทน, เจ้าของคือ 0:0 หรือ `--chown`, ชื่อหาจาก `/etc/passwd` และ `/etc/group` ของ image `WORKDIR` สร้างโฟลเดอร์ให้ `USER` ปัจจุบันเหมือน BuildKit
+กติกาของ `COPY`: ต้นทางที่เป็นโฟลเดอร์คัดลอกเนื้อหา, ปลายทางที่ลงท้าย `/` หรือเป็นโฟลเดอร์อยู่แล้วรับไฟล์ไว้ข้างใน, โฟลเดอร์เดิมคง mode และเจ้าของ, ไฟล์เดิมถูกแทน, pattern ที่ตรงหลายไฟล์ต้องมีปลายทางลงท้าย `/`, เจ้าของคือ 0:0 หรือ `--chown` (ตัวเลขที่ไม่มี group ใช้เป็นทั้ง UID และ GID), ชื่อหาจาก `/etc/passwd` และ `/etc/group` ของ image `WORKDIR` สร้างโฟลเดอร์ให้ `USER` ปัจจุบันเหมือน BuildKit
 
 ## การ commit layer
 
@@ -82,7 +85,7 @@ flowchart LR
 3. เดินไฟล์ตามลำดับชื่อ แล้วส่ง tar เข้า SHA-256 โดยไม่เก็บ tar: char device 0/0 เป็น `.wh.<name>`, `opaque` เป็น `.wh..wh..opq`, inode ซ้ำเป็น hard link, xattr เป็น PAX เรียงชื่อ, เวลาเป็นวินาที ไม่ใส่ชื่อ user, `atime` หรือ `ctime`
 4. ย้าย `upper/` เป็น `layers/<diffID>/diff` ใน staging
 
-เนื้อหาและ metadata เดียวกันจึงได้ diffID เดียวกัน และแตก tar ชุดนั้นกลับแล้วได้ผลเดิม `upper/` ที่ว่างไม่สร้าง layer ชื่อไฟล์จริงที่ขึ้นต้นด้วย `.wh.` เก็บเป็น layer ไม่ได้ ให้ล้มเหลว
+เวลาของโฟลเดอร์รากเป็น 0 เพราะเปลี่ยนทุกครั้งที่เขียน เนื้อหาและ metadata เดียวกันจึงได้ diffID เดียวกัน (โฟลเดอร์ที่ถูกเพิ่มไฟล์มีเวลาใหม่ทุกครั้ง diffID จึงต่างกันระหว่าง build เหมือน Docker) และแตก tar ชุดนั้นกลับแล้วได้ผลเดิม `upper/` ที่ว่างและไม่เปลี่ยน mode ของรากไม่สร้าง layer ชื่อไฟล์จริงที่ขึ้นต้นด้วย `.wh.` เก็บเป็น layer ไม่ได้ ให้ล้มเหลว
 
 image ที่ build เองไม่มี manifest เพราะ digest ของไฟล์ที่บีบอัดเกิดตอน push (`meta.json` ไม่มี `manifest_digest`)
 
@@ -90,6 +93,7 @@ image ที่ build เองไม่มี manifest เพราะ digest �
 
 - ทุกอย่างอยู่ใน `tmp/<random>/` จนขั้นสุดท้าย ย้าย layer, image และชื่อภายใต้ store lock ชื่อเปลี่ยนท้ายสุด (AC-006-3)
 - `INT`, `TERM` หรือ `HUP` ครั้งแรกหยุดขั้นที่กำลังทำทันที ลบ staging และจบด้วย `128 + signal`
+- ข้อยกเว้น: ระหว่างคิด diffID จะรอให้เสร็จก่อนจึงหยุด และระหว่าง pull base image process จบทันทีเหมือน `rocker pull`
 - ถูก `kill -9`: PID 1 ตายตาม และคำสั่งถัดไปลบ cgroup `build-<random>` กับ `tmp/<random>`
 
 **กัน `rmi`**: `tmp/<random>/uses.json` เก็บ layer ของ base การลบ layer นับรายการนี้ด้วย ลบชื่อหรือ image ของ base ได้ แต่ layer ยังอยู่จน build จบ ถ้า build ล้มเหลว การลบ image ครั้งถัดไปเก็บ layer ที่ไม่มีใครใช้
@@ -114,6 +118,17 @@ image ที่ build เองไม่มี manifest เพราะ digest �
 | `ONBUILD` (M2c) | parser แยกคำสั่งเดี่ยวได้ |
 | `RUN --mount` (M2d) | mount เพิ่มใน init หลัง overlay; ต้องลบจุด mount ที่สร้างเหมือน `/proc` |
 | network | เพิ่มใน init และ supervisor ที่เดียว ใช้ทั้ง `run` และ `RUN` |
+
+## การทดสอบ
+
+| ชุด | สิทธิ์ | ครอบคลุม |
+|---|---|---|
+| unit test | ผู้ใช้ปกติ | parser, ตัวแปร, `.dockerignore`, mode, config, การเปิดไฟล์ใน context รวมกรณี rename พร้อมกัน |
+| `tests/pack.rs` | ผู้ใช้ปกติ | layer ไปกลับ, layer ของ build ที่ยังรัน |
+| `tests/build.rs` | user namespace | 27 กรณีจาก `tests/common/builds.rs` |
+| `tests/m2a_root.rs` | root | 27 กรณีเดิม และอีก 3 กรณี: เจ้าของไฟล์, สิทธิ์ของ `RUN`, layer ตรงกับ digest |
+
+ยังไม่ได้ทดสอบ: disk เต็มระหว่าง build และการเทียบกับ Docker (Docker Desktop ปิดอยู่) ชุดอ้างอิงใน requirement ใช้ `apk add` จึงต้องรอ REQ-011 test ใช้ชุดที่ตัดส่วนนั้นออก
 
 ## ความเสี่ยง
 
