@@ -4,7 +4,7 @@ Container software แบบ Docker ที่เขียนด้วย Rust �
 
 ## สถานะ
 
-โค้ดของ M1 ครบแล้ว: `pull`, `run` แบบ foreground, `images`, `rmi`, `ps` และ `rm` การรันด้วยสิทธิ์ root จริงยังรอผลทดสอบ ยังไม่มี `build` และ network ใน container ดูขอบเขตใน [requirement](docs/requirements/rocker-v1.md) และการออกแบบใน [design](docs/design/rocker-m1.md)
+โค้ดของ M1 ครบแล้ว: `pull`, `run` แบบ foreground, `images`, `rmi`, `ps` และ `rm` root test ผ่าน 40/40 ทั้งบน kali-linux และ Ubuntu-24.04 เมื่อ 2026-12-30 ส่วนการตรวจด้วยมือยังรอผล ยังไม่มี `build` และ network ใน container ดูขอบเขตใน [requirement](docs/requirements/rocker-v1.md) และการออกแบบใน [design](docs/design/rocker-m1.md)
 
 ## สิ่งที่ต้องมี
 
