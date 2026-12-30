@@ -1,0 +1,328 @@
+//! Builds the file system a container sees. Runs inside its mount namespace,
+//! while the host is still visible.
+
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::Path;
+
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags};
+use rustix::io::Errno;
+use rustix::mount::{
+    FsMountFlags, FsOpenFlags, MountAttrFlags, MountPropagationFlags, MoveMountFlags,
+    OpenTreeFlags, UnmountFlags,
+};
+
+use super::InitSpec;
+use super::channel::InitError;
+use crate::{Privilege, sys};
+
+/// Kernel settings that root may read but not write. The kernel checks only the
+/// owner of many of these files, so removing capabilities does not protect them.
+const READ_ONLY: [&str; 5] = [
+    "proc/bus",
+    "proc/fs",
+    "proc/irq",
+    "proc/sys",
+    "proc/sysrq-trigger",
+];
+
+/// Files that tell about the host or its other processes.
+const HIDDEN: [&str; 10] = [
+    "proc/acpi",
+    "proc/asound",
+    "proc/kcore",
+    "proc/keys",
+    "proc/latency_stats",
+    "proc/sched_debug",
+    "proc/scsi",
+    "proc/timer_list",
+    "proc/timer_stats",
+    "sys/firmware",
+];
+
+/// Name, major and minor number.
+const DEVICES: [(&str, u32, u32); 6] = [
+    ("null", 1, 3),
+    ("zero", 1, 5),
+    ("full", 1, 7),
+    ("random", 1, 8),
+    ("urandom", 1, 9),
+    ("tty", 5, 0),
+];
+
+const DEVICE_LINKS: [(&str, &str); 5] = [
+    ("/proc/self/fd", "fd"),
+    ("/proc/self/fd/0", "stdin"),
+    ("/proc/self/fd/1", "stdout"),
+    ("/proc/self/fd/2", "stderr"),
+    ("pts/ptmx", "ptmx"),
+];
+
+const DEFAULT_ATTRIBUTES: MountAttrFlags = MountAttrFlags::MOUNT_ATTR_NOSUID
+    .union(MountAttrFlags::MOUNT_ATTR_NODEV)
+    .union(MountAttrFlags::MOUNT_ATTR_NOEXEC);
+
+type Result<T> = std::result::Result<T, InitError>;
+
+/// Adds what was being done to an error.
+trait Step<T> {
+    fn step(self, step: impl FnOnce() -> String) -> Result<T>;
+}
+
+impl<T, E: Into<std::io::Error>> Step<T> for std::result::Result<T, E> {
+    fn step(self, step: impl FnOnce() -> String) -> Result<T> {
+        self.map_err(|error| InitError::setup(step(), &error.into()))
+    }
+}
+
+/// Mounts everything and makes it the root of this process. Nothing of the host
+/// can be reached afterwards.
+pub(super) fn enter(spec: &InitSpec) -> Result<()> {
+    // Otherwise the mounts would also appear on the host.
+    rustix::mount::mount_change(
+        "/",
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )
+    .step(|| "make mounts private".to_owned())?;
+
+    let root = mount_overlay(spec)?;
+    let root = root.as_fd();
+    mount_at(root, "proc", "proc", &[], DEFAULT_ATTRIBUTES)?;
+    mount_dev(root, spec.privilege)?;
+    let read_only = DEFAULT_ATTRIBUTES | MountAttrFlags::MOUNT_ATTR_RDONLY;
+    mount_at(root, "sys", "sysfs", &[], read_only)?;
+    mount_at(root, "sys/fs/cgroup", "cgroup2", &[], read_only)?;
+    for path in READ_ONLY {
+        make_read_only(root, path)?;
+    }
+    for path in HIDDEN {
+        hide(root, path)?;
+    }
+
+    // The old root ends up on top of the new one and is unmounted from there, so
+    // the image needs no directory for it.
+    rustix::process::fchdir(root).step(|| "enter the root file system".to_owned())?;
+    rustix::process::pivot_root(".", ".").step(|| "change the root file system".to_owned())?;
+    rustix::mount::unmount(".", UnmountFlags::DETACH).step(|| "leave the host".to_owned())?;
+    rustix::process::chdir("/").step(|| "enter the root file system".to_owned())
+}
+
+fn mount_overlay(spec: &InitSpec) -> Result<OwnedFd> {
+    let mut lower: Vec<&Path> = Vec::new();
+    for layer in &spec.layers {
+        // The kernel refuses duplicates, and a layer has no effect below itself.
+        if !lower.contains(&layer.as_path()) {
+            lower.push(layer);
+        }
+    }
+    let mut options: Vec<(&str, &Path)> = lower
+        .into_iter()
+        .map(|layer| ("lowerdir+", layer))
+        .collect();
+    options.extend([
+        ("upperdir", spec.upper.as_path()),
+        ("workdir", spec.work.as_path()),
+        // An image must not be able to use features that follow paths stored in
+        // its own attributes.
+        ("redirect_dir", Path::new("nofollow")),
+        ("metacopy", Path::new("off")),
+        ("index", Path::new("off")),
+    ]);
+
+    let mount = || -> rustix::io::Result<OwnedFd> {
+        let context = rustix::mount::fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)?;
+        let context = context.as_fd();
+        if spec.privilege == Privilege::Unprivileged {
+            rustix::mount::fsconfig_set_flag(context, "userxattr")?;
+        }
+        for (key, value) in &options {
+            rustix::mount::fsconfig_set_string(context, *key, *value)?;
+        }
+        rustix::mount::fsconfig_create(context)?;
+        // Images may contain device nodes, for example of the host's disk.
+        let mount = rustix::mount::fsmount(
+            context,
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::MOUNT_ATTR_NODEV,
+        )?;
+        rustix::mount::move_mount(
+            &mount,
+            "",
+            CWD,
+            &spec.rootfs,
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+        )?;
+        Ok(mount)
+    };
+    mount().step(|| "mount the image".to_owned())
+}
+
+/// Opens a path below the new root. Symlinks of the image cannot lead outside.
+fn open_inside(root: BorrowedFd<'_>, path: &str) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat2(
+        root,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    )
+}
+
+fn attach(mount: BorrowedFd<'_>, target: BorrowedFd<'_>) -> rustix::io::Result<()> {
+    rustix::mount::move_mount(
+        mount,
+        "",
+        target,
+        "",
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+    )
+}
+
+fn new_mount(
+    kind: &str,
+    options: &[(&str, &str)],
+    attributes: MountAttrFlags,
+) -> rustix::io::Result<OwnedFd> {
+    let context = rustix::mount::fsopen(kind, FsOpenFlags::FSOPEN_CLOEXEC)?;
+    for (key, value) in options {
+        if value.is_empty() {
+            rustix::mount::fsconfig_set_flag(&context, *key)?;
+        } else {
+            rustix::mount::fsconfig_set_string(&context, *key, *value)?;
+        }
+    }
+    rustix::mount::fsconfig_create(&context)?;
+    rustix::mount::fsmount(&context, FsMountFlags::FSMOUNT_CLOEXEC, attributes)
+}
+
+/// Mounts a new file system. The directory is created if it is missing, which is
+/// only possible right below the root.
+fn mount_at(
+    root: BorrowedFd<'_>,
+    path: &str,
+    kind: &str,
+    options: &[(&str, &str)],
+    attributes: MountAttrFlags,
+) -> Result<OwnedFd> {
+    let mount = || {
+        let target = match open_inside(root, path) {
+            Err(Errno::NOENT) if !path.contains('/') => {
+                rustix::fs::mkdirat(root, path, Mode::from_raw_mode(0o755))?;
+                open_inside(root, path)?
+            }
+            target => target?,
+        };
+        let mount = new_mount(kind, options, attributes)?;
+        attach(mount.as_fd(), target.as_fd())?;
+        Ok::<_, Errno>(mount)
+    };
+    mount().step(|| format!("mount /{path}"))
+}
+
+fn mount_dev(root: BorrowedFd<'_>, privilege: Privilege) -> Result<()> {
+    let dev = mount_at(
+        root,
+        "dev",
+        "tmpfs",
+        &[("mode", "755"), ("size", "65536k")],
+        MountAttrFlags::MOUNT_ATTR_NOSUID,
+    )?;
+    for (name, major, minor) in DEVICES {
+        create_device(dev.as_fd(), name, major, minor, privilege)
+            .step(|| format!("create /dev/{name}"))?;
+    }
+    for (target, name) in DEVICE_LINKS {
+        rustix::fs::symlinkat(target, &dev, name).step(|| format!("create /dev/{name}"))?;
+    }
+    for name in ["pts", "shm", "mqueue"] {
+        rustix::fs::mkdirat(&dev, name, Mode::from_raw_mode(0o755))
+            .step(|| format!("create /dev/{name}"))?;
+    }
+
+    let mut terminals = vec![("newinstance", ""), ("ptmxmode", "0666"), ("mode", "0620")];
+    if privilege == Privilege::Root {
+        // Group tty. A user namespace with one user has no such group.
+        terminals.push(("gid", "5"));
+    }
+    let no_exec = MountAttrFlags::MOUNT_ATTR_NOSUID | MountAttrFlags::MOUNT_ATTR_NOEXEC;
+    mount_at(root, "dev/pts", "devpts", &terminals, no_exec)?;
+    let shared_memory = [("mode", "1777"), ("size", "65536k")];
+    mount_at(root, "dev/shm", "tmpfs", &shared_memory, DEFAULT_ATTRIBUTES)?;
+    mount_at(root, "dev/mqueue", "mqueue", &[], DEFAULT_ATTRIBUTES)?;
+    Ok(())
+}
+
+fn create_device(
+    dev: BorrowedFd<'_>,
+    name: &str,
+    major: u32,
+    minor: u32,
+    privilege: Privilege,
+) -> rustix::io::Result<()> {
+    let mode = Mode::from_raw_mode(0o666);
+    match privilege {
+        Privilege::Root => {
+            let number = rustix::fs::makedev(major, minor);
+            rustix::fs::mknodat(dev, name, FileType::CharacterDevice, mode, number)?;
+            // mknod applies the umask.
+            rustix::fs::chmodat(dev, name, mode, AtFlags::empty())
+        }
+        Privilege::Unprivileged => {
+            let host = rustix::mount::open_tree(
+                CWD,
+                format!("/dev/{name}"),
+                OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+            )?;
+            rustix::fs::mknodat(dev, name, FileType::RegularFile, mode, 0)?;
+            attach(host.as_fd(), open_inside(dev, name)?.as_fd())
+        }
+    }
+}
+
+/// Copy of the mount that contains `path`, showing only `path`.
+fn clone_mount(directory: BorrowedFd<'_>, path: &str) -> rustix::io::Result<OwnedFd> {
+    let mut flags = OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC;
+    if path.is_empty() {
+        flags |= OpenTreeFlags::AT_EMPTY_PATH;
+    }
+    rustix::mount::open_tree(directory, path, flags)
+}
+
+/// `None` if the kernel does not have this file.
+fn open_optional(root: BorrowedFd<'_>, path: &str) -> Result<Option<OwnedFd>> {
+    match open_inside(root, path) {
+        Err(Errno::NOENT) => Ok(None),
+        target => target.map(Some).step(|| format!("open /{path}")),
+    }
+}
+
+fn make_read_only(root: BorrowedFd<'_>, path: &str) -> Result<()> {
+    let Some(target) = open_optional(root, path)? else {
+        return Ok(());
+    };
+    let remount = || -> std::io::Result<()> {
+        let copy = clone_mount(target.as_fd(), "")?;
+        sys::set_read_only(copy.as_fd())?;
+        Ok(attach(copy.as_fd(), target.as_fd())?)
+    };
+    remount().step(|| format!("make /{path} read-only"))
+}
+
+fn hide(root: BorrowedFd<'_>, path: &str) -> Result<()> {
+    let Some(target) = open_optional(root, path)? else {
+        return Ok(());
+    };
+    let cover = || {
+        let stat = rustix::fs::fstat(&target)?;
+        let mount = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            new_mount(
+                "tmpfs",
+                &[("size", "4k")],
+                DEFAULT_ATTRIBUTES | MountAttrFlags::MOUNT_ATTR_RDONLY,
+            )?
+        } else {
+            clone_mount(open_inside(root, "dev")?.as_fd(), "null")?
+        };
+        attach(mount.as_fd(), target.as_fd())
+    };
+    cover().step(|| format!("hide /{path}"))
+}

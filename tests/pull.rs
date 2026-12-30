@@ -288,6 +288,7 @@ fn a_missing_platform_is_named() {
         let options = ImageOptions {
             architecture: "arm64",
             single,
+            ..ImageOptions::default()
         };
         registry.publish_with("app", "1", &[app("x")], &options);
         let root = tempfile::tempdir().unwrap();

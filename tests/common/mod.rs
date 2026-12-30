@@ -1,8 +1,10 @@
 //! Helpers shared by the integration tests. Not every test uses all of them.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports, unused_macros)]
 
+pub mod container;
 pub mod layer;
 pub mod registry;
+pub mod scenarios;
 
 use rocker::Privilege;
 use rocker::digest::Digest;
@@ -10,6 +12,13 @@ use rocker::registry::Client;
 use rocker::store::{ContainerConfig, OwnedContainer, Store, new_id};
 use std::path::Path;
 use std::time::Duration;
+
+pub fn require_root() {
+    assert!(
+        rustix::process::geteuid().is_root(),
+        "these tests must run as root"
+    );
+}
 
 /// Opens a store that works without root.
 pub fn open_store(root: &Path) -> Store {

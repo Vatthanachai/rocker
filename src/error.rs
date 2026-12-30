@@ -2,6 +2,7 @@ use thiserror::Error as ThisError;
 
 use crate::reference::{Reference, ReferenceError};
 use crate::registry::RegistryError;
+use crate::runtime::{HostError, RuntimeError};
 use crate::store::StoreError;
 
 /// Any failure a command can report to the user.
@@ -34,6 +35,24 @@ pub enum Error {
     /// Removing an image by ID would remove more than one name.
     #[error("cannot remove image {image}: it has several names, remove them one by one: {names}")]
     ImageHasSeveralNames { image: String, names: String },
+    /// The container name has characters that are not allowed.
+    #[error(
+        "invalid container name {0:?}: use at least two letters, digits, '_', '.' or '-', \
+         starting with a letter or digit"
+    )]
+    InvalidContainerName(String),
+    /// Another container has this name.
+    #[error("the container name {0:?} is already in use")]
+    ContainerNameTaken(String),
+    /// A value of `-e` has no name.
+    #[error("invalid environment variable {0:?}: expected NAME=VALUE or NAME")]
+    InvalidEnvironment(String),
+    /// Neither the image nor the user says what to run.
+    #[error("no command to run: the image has none, so add one after the image name")]
+    NoCommand,
+    /// A container could not be started or watched.
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
     /// The local data could not be read or changed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -46,4 +65,10 @@ pub enum PullError {
     Registry(#[from] RegistryError),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+impl From<HostError> for Error {
+    fn from(error: HostError) -> Self {
+        Self::Runtime(error.into())
+    }
 }

@@ -13,7 +13,9 @@ pub mod image;
 mod privilege;
 pub mod reference;
 pub mod registry;
+pub mod runtime;
 pub mod store;
+mod sys;
 
 pub use error::Error;
 pub use privilege::Privilege;

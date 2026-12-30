@@ -211,6 +211,11 @@ impl Store {
         })
     }
 
+    /// What this store may do on the host.
+    pub fn privilege(&self) -> Privilege {
+        self.privilege
+    }
+
     /// Directory holding the unpacked content of a layer.
     pub fn layer_diff(&self, diff_id: &Digest) -> PathBuf {
         self.layer(diff_id).join(DIFF_DIR)
@@ -534,7 +539,7 @@ impl Trash {
     }
 }
 
-fn random_bytes(buffer: &mut [u8]) -> Result<(), StoreError> {
+pub(crate) fn random_bytes(buffer: &mut [u8]) -> Result<(), StoreError> {
     // Requests of up to 256 bytes are never cut short.
     rustix::rand::getrandom(buffer, rustix::rand::GetRandomFlags::empty())
         .context("read", Path::new("/dev/urandom"))?;

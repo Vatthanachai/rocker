@@ -525,6 +525,7 @@ dependencies = [
  "clap",
  "flate2",
  "jiff",
+ "libc",
  "rustix",
  "ruzstd",
  "serde",

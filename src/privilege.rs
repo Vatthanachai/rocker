@@ -1,5 +1,7 @@
+use serde::{Deserialize, Serialize};
+
 /// How much rocker may do on this host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Privilege {
     /// Real root. This is what the `rocker` command always uses.
     Root,

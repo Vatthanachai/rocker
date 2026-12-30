@@ -11,7 +11,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use rocker::digest::Digest;
 use rocker::reference::Reference;
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub const INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -76,6 +76,8 @@ pub struct Published {
 
 pub struct ImageOptions {
     pub architecture: &'static str,
+    /// The `config` object: what containers of this image run.
+    pub config: Value,
     /// Publish the manifest directly, without an index.
     pub single: bool,
 }
@@ -84,6 +86,7 @@ impl Default for ImageOptions {
     fn default() -> Self {
         Self {
             architecture: "amd64",
+            config: json!({"Cmd": ["/bin/sh"], "Healthcheck": {"Test": ["NONE"]}}),
             single: false,
         }
     }
@@ -159,6 +162,20 @@ impl Registry {
         self.publish_with(repository, tag, layers, &ImageOptions::default())
     }
 
+    pub fn publish_config(
+        &self,
+        repository: &str,
+        tag: &str,
+        layers: &[Vec<u8>],
+        config: Value,
+    ) -> Published {
+        let options = ImageOptions {
+            config,
+            ..ImageOptions::default()
+        };
+        self.publish_with(repository, tag, layers, &options)
+    }
+
     pub fn publish_with(
         &self,
         repository: &str,
@@ -174,7 +191,7 @@ impl Registry {
         let config = json!({
             "architecture": options.architecture,
             "os": "linux",
-            "config": {"Cmd": ["/bin/sh"], "Healthcheck": {"Test": ["NONE"]}},
+            "config": options.config,
             "rootfs": {"type": "layers", "diff_ids": diff_ids},
         })
         .to_string();

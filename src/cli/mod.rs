@@ -7,13 +7,14 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use crate::Error;
 use crate::Privilege;
-use crate::engine::{self, PullEvent};
+use crate::engine::{self, Overrides, PullEvent, RunEvent, RunOptions};
 use crate::reference::Reference;
 use crate::registry::Client;
+use crate::runtime::{self, Host, RuntimeError, StartFailure};
 use crate::store::Store;
 
 /// Where rocker keeps its data unless `ROCKER_ROOT` says otherwise.
@@ -35,6 +36,8 @@ enum Command {
         /// Image name, for example alpine:3.22 or quay.io/org/app
         image: String,
     },
+    /// Create a container and run a command in it
+    Run(RunArgs),
     /// List images
     Images,
     /// Remove one or more images
@@ -43,6 +46,36 @@ enum Command {
         #[arg(required = true, value_name = "IMAGE")]
         images: Vec<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Remove the container when it exits
+    #[arg(long)]
+    rm: bool,
+    /// Name of the container
+    #[arg(long)]
+    name: Option<String>,
+    /// Set an environment variable, or take its value from the host
+    #[arg(short, long, value_name = "NAME[=VALUE]")]
+    env: Vec<String>,
+    /// Working directory inside the container
+    #[arg(short, long, value_name = "DIR")]
+    workdir: Option<String>,
+    /// User or UID, optionally with :group or :gid
+    #[arg(short, long)]
+    user: Option<String>,
+    /// Program to run instead of the entrypoint of the image
+    #[arg(long, value_name = "PROGRAM")]
+    entrypoint: Option<String>,
+    /// Pass stdin to the container
+    #[arg(short, long)]
+    interactive: bool,
+    /// Image name or ID
+    image: String,
+    /// Command and arguments. Everything after the image belongs to it
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
 }
 
 /// Runs the program with the arguments of this process.
@@ -56,6 +89,10 @@ pub fn main_unprivileged() -> ExitCode {
 }
 
 fn run(args: impl IntoIterator<Item = OsString>, privilege: Privilege) -> ExitCode {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if args.get(1).is_some_and(|arg| arg == runtime::INIT_COMMAND) {
+        return runtime::init_main();
+    }
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
@@ -68,9 +105,21 @@ fn run(args: impl IntoIterator<Item = OsString>, privilege: Privilege) -> ExitCo
             };
         }
     };
+    let failure = match cli.command {
+        // Other codes could come from the command in the container.
+        Command::Run(_) => ExitCode::from(EXIT_USAGE),
+        _ => ExitCode::FAILURE,
+    };
     execute(cli.command, privilege).unwrap_or_else(|error| {
         report(&error);
-        ExitCode::FAILURE
+        match error {
+            Error::Runtime(RuntimeError::Start { kind, .. }) => ExitCode::from(match kind {
+                StartFailure::Setup => EXIT_USAGE,
+                StartFailure::NotExecutable => 126,
+                StartFailure::NotFound => 127,
+            }),
+            _ => failure,
+        }
     })
 }
 
@@ -90,6 +139,41 @@ fn execute(command: Command, privilege: Privilege) -> Result<ExitCode, Error> {
             engine::pull(&open_store()?, &Client::new(), &reference, &mut |event| {
                 print_event(&mut io::stdout(), event)
             })?;
+        }
+        Command::Run(args) => {
+            let options = RunOptions {
+                image: args.image,
+                name: args.name,
+                overrides: Overrides {
+                    entrypoint: args.entrypoint,
+                    args: args.args,
+                    env: args.env,
+                    working_dir: args.workdir,
+                    user: args.user,
+                },
+                stdin: args.interactive,
+                auto_remove: args.rm,
+            };
+            // Stdout belongs to the container.
+            let code = engine::run(
+                &open_store()?,
+                &Client::new(),
+                &Host::detect(),
+                &options,
+                &mut |event| match event {
+                    RunEvent::ImageMissing(image) => {
+                        print(writeln!(
+                            io::stderr(),
+                            "rocker: image {image} is not on this machine"
+                        ));
+                    }
+                    RunEvent::Pull(event) => print_event(&mut io::stderr(), event),
+                    RunEvent::CleanupFailed(error) => {
+                        print(writeln!(io::stderr(), "rocker: warning: {error}"));
+                    }
+                },
+            )?;
+            return Ok(ExitCode::from(code));
         }
         Command::Images => {
             let rows = engine::list_images(&open_store()?)?;
