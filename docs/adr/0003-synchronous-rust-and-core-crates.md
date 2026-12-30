@@ -26,8 +26,7 @@
 |---|---|---|---|
 | `clap` (derive) | 4.6.10 | 2026-11 | CLI |
 | `rustix` | 1.1.7 | 2026-12 | syscall |
-| `libc` | 0.2.192 | 2026-12 | `clone3`, `execve`, `sigaction` ที่ `rustix` ไม่มี API สาธารณะให้ใช้ |
-| `signal-hook` | 0.4.7 | 2026-12 | รับ signal ใน supervisor |
+| `libc` | 0.2.192 | 2026-12 | `clone3`, `execve`, `mount_setattr`, `signalfd` และ `sigaction` ที่ `rustix` ไม่มี API สาธารณะให้ใช้ |
 | `ureq` (ปิด default, เปิด `rustls`) | 3.6.1 | 2026-12 | HTTPS ปิด `gzip` เพื่อให้ได้ bytes เดิมไปตรวจ digest |
 | `serde`, `serde_json` | 1.x, 1.0.157 | 2026-12 | JSON |
 | `sha2` | 0.11.3 | 2026-11 | digest |
@@ -38,7 +37,7 @@
 | `thiserror` | 2.0.27 | 2026-12 | error |
 | `tempfile` (dev) | 3.27.0 | 2026-03 | test |
 
-`libc` และ `signal-hook` เพิ่มเมื่อถึงขั้นที่ 7 ของ design M1 ส่วนที่เหลืออยู่ใน `Cargo.toml` แล้ว
+แก้ไขระหว่างทำขั้นที่ 7 ของ design M1: ฉบับที่อนุมัติมี `signal-hook` 0.4.7 ด้วย แต่ไม่ได้เพิ่ม เพราะ `signalfd` ผ่าน `libc` รอรวมกับ pidfd ด้วย `poll` ได้โดยตรง
 
 ล็อกไฟล์ใช้ `std::fs::File::lock` (Rust 1.89 ขึ้นไป) ไม่ต้องเพิ่ม crate
 

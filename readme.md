@@ -4,11 +4,11 @@ Container software แบบ Docker ที่เขียนด้วย Rust �
 
 ## สถานะ
 
-อยู่ระหว่างทำ M1 ตอนนี้ใช้ได้เพียง `rocker pull <image>` ยังรัน container ไม่ได้ ดูขอบเขตใน [requirement](docs/requirements/rocker-v1.md) และแผนใน [design](docs/design/rocker-m1.md)
+โค้ดของ M1 ครบแล้ว: `pull`, `run` แบบ foreground, `images`, `rmi`, `ps` และ `rm` การรันด้วยสิทธิ์ root จริงยังรอผลทดสอบ ยังไม่มี `build` และ network ใน container ดูขอบเขตใน [requirement](docs/requirements/rocker-v1.md) และการออกแบบใน [design](docs/design/rocker-m1.md)
 
 ## สิ่งที่ต้องมี
 
-- Linux หรือ WSL2 แบบ `amd64`
+- Linux หรือ WSL2 แบบ `amd64` ที่ใช้ kernel 6.8 ขึ้นไปและ cgroup v2
 - Rust 1.100 ขึ้นไป และ C compiler (`gcc` หรือ `clang`)
 
 ## Build
@@ -21,7 +21,29 @@ cargo build
 $CARGO_TARGET_DIR/debug/rocker --help
 ```
 
-`rocker pull` ต้องใช้สิทธิ์ root และเก็บข้อมูลที่ `/var/lib/rocker` เปลี่ยนที่เก็บได้ด้วย environment `ROCKER_ROOT` ซึ่งต้องไม่อยู่บน drive ของ Windows
+## ใช้งาน
+
+ทุกคำสั่งต้องใช้สิทธิ์ root ยกเว้น `--help` และ `--version` เรียกผ่าน `sudo` ด้วย path เต็มของ binary ที่ build ไว้ ตัวอย่างต่อไปนี้ยังไม่ได้ลองด้วย root จริง
+
+| คำสั่ง | ผล |
+|---|---|
+| `rocker pull alpine:3.22` | ดาวน์โหลด image |
+| `rocker run --rm -it alpine:3.22 sh` | เปิด shell ใน container แล้วลบ container เมื่อจบ |
+| `rocker run --name web -e A=1 -w /tmp -u nobody alpine:3.22 env` | รันคำสั่งโดยกำหนดค่าต่างๆ |
+| `rocker images`, `rocker rmi alpine:3.22` | ดูและลบ image |
+| `rocker ps -a`, `rocker rm web`, `rocker rm -f web` | ดูและลบ container |
+
+`rocker run` จบด้วย exit code ของคำสั่งใน container หรือ 125 เมื่อ rocker เองล้มเหลว, 126 เมื่อเรียกคำสั่งไม่ได้ และ 127 เมื่อไม่พบคำสั่ง
+
+ข้อมูลอยู่ที่ `/var/lib/rocker` เปลี่ยนได้ด้วย environment `ROCKER_ROOT` ซึ่งต้องไม่อยู่บน drive ของ Windows
+
+### ต่างจาก Docker
+
+- ปิด terminal แล้ว container หยุดภายใน 12 วินาที เพราะไม่มี daemon ดูแลต่อ (`run -d` จะมาใน M3)
+- ไม่มี `-t`: Ctrl+C หรือ `SIGTERM` ครั้งที่ 3 บังคับหยุด container และจบด้วย 137
+- `mknod` ของ device ใน container ใช้ไม่ได้ และ image ที่มี device node เปิด device นั้นไม่ได้
+- ยังไม่มี network ใน container
+- root ใน container ยังเป็น UID 0 ของ host และไม่มี seccomp ให้รันเฉพาะ image ที่เชื่อถือ
 
 ## ทดสอบ
 
@@ -37,8 +59,15 @@ Test ที่ต่อ registry จริง (ใช้อินเทอร์
 cargo test --test live_registry -- --ignored
 ```
 
-Test ที่ต้องใช้ root ให้รันเองใน terminal ตัว build ใช้ผู้ใช้ปกติ มีเพียง test binary ที่รันผ่าน `sudo` ใช้ข้อมูลในโฟลเดอร์ชั่วคราว ไม่แตะ `/var/lib/rocker` และมีหนึ่งข้อที่ใช้อินเทอร์เน็ต ผู้ใช้รันผ่านครบ 4 ข้อทั้งบน kali-linux และ Ubuntu-24.04 เมื่อ 2026-12-30
+Test ที่ต้องใช้ root ให้รันเองใน terminal ตัว build ใช้ผู้ใช้ปกติ มีเพียง test binary ที่รันผ่าน `sudo`
 
 ```bash
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- --ignored --test-threads=1
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- --ignored
 ```
+
+- ใช้ข้อมูลในโฟลเดอร์ชั่วคราว ไม่แตะ `/var/lib/rocker` และลบเฉพาะ cgroup ที่ตัวเองสร้าง เหลือเพียงโฟลเดอร์ว่าง `/sys/fs/cgroup/rocker` ซึ่งหายเมื่อรีบูต
+- มีหนึ่งข้อที่ลองเปิดดิสก์ของ host แบบอ่านอย่างเดียวจากใน container เพื่อยืนยันว่าถูกปฏิเสธ ไม่มีข้อใดเขียนลงดิสก์ตรง
+- หนึ่งข้อใช้อินเทอร์เน็ต
+- ผลที่คาด: ผ่าน 40 ข้อ ไม่มีข้อที่ล้มเหลว ฉบับปัจจุบันยังไม่ได้รัน ฉบับก่อนหน้า (4 ข้อ) ผ่านทั้งบน kali-linux และ Ubuntu-24.04 เมื่อ 2026-12-30
+
+`rocker-userns` เป็น binary สำหรับ test เท่านั้น

@@ -4,7 +4,7 @@
 อัปเดตล่าสุด: 2026-12-30
 อ้างอิง: [requirement](../requirements/rocker-v1.md) REQ-001 ถึง REQ-005 และ REQ-018, [ADR-0001](../adr/0001-supervisor-per-container-without-daemon.md), [ADR-0002](../adr/0002-overlayfs-and-uncompressed-layer-store.md), [ADR-0003](../adr/0003-synchronous-rust-and-core-crates.md)
 
-ความคืบหน้า: ขั้นที่ 1-4 ของ[ลำดับลงมือทำ](#ลำดับลงมือทำ)มีโค้ดแล้ว ส่วนที่เหลือเป็นแผน
+ความคืบหน้า: มีโค้ดครบทุกขั้นของ[ลำดับลงมือทำ](#ลำดับลงมือทำ) AC ระดับ 3 ของขั้นที่ 5-11 รอผู้ใช้รันด้วย root ([รายละเอียด](#สิ่งที่พิสูจน์แล้วและยังไม่พิสูจน์))
 
 ## ภาพรวม
 
@@ -37,13 +37,19 @@ flowchart LR
 | `registry` | token, manifest, blob, เลือก platform |
 | `store` | ล็อก, image, container, การลบสิ่งที่ไม่มีใครอ้าง |
 | `store::unpack` | แตก layer อย่างปลอดภัย |
-| `runtime::preflight` | ตรวจ root และความสามารถของ host |
+| `image` | ค่าใน config ของ image ที่ใช้ตอนรัน |
+| `privilege` | แยก root จริงกับ user namespace ของ test |
+| `runtime::preflight` | ตรวจความสามารถของ host |
 | `runtime::supervisor` | clone, stdio/TTY, signal, รอผล, เก็บกวาด |
-| `runtime::init` | namespace, mount, `pivot_root`, user, `execve` |
+| `runtime::terminal` | raw mode และขนาดของ terminal ของผู้ใช้ |
+| `runtime::channel` | ข้อความระหว่าง supervisor กับ init |
+| `runtime::init` | ลำดับเตรียมตัวของ PID 1, ลดสิทธิ์, `execve` |
+| `runtime::rootfs` | mount, `pivot_root` |
+| `runtime::user` | หา user จาก `/etc/passwd` และ `/etc/group` |
 | `runtime::cgroup` | สร้าง ฆ่า และลบ cgroup |
 | `digest` | digest แบบ `sha256:` และ reader ที่คิด digest ระหว่างอ่าน |
 | `store::compression` | คลาย gzip และ zstd โดยดูจากเนื้อหา |
-| `sys` | ที่เดียวที่มี `unsafe`: `clone3`, `execve`, `sigaction` |
+| `sys` | ที่เดียวที่มี `unsafe`: `clone3`, `execve`, `mount_setattr`, `signalfd`, `sigaction` |
 
 `store` และ `registry` ไม่รู้จัก `runtime`; `runtime` ไม่รู้จัก `store` รับ path และ spec จาก `engine` นอก Linux ให้ `compile_error!` พร้อมข้อความว่าให้ build ใน WSL2 (A1)
 
@@ -156,10 +162,11 @@ sequenceDiagram
   S->>I: InitSpec (JSON)
   I->>I: mount, pivot_root, เปิด TTY, เปลี่ยน user
   I->>S: ready (พร้อม PTY master ถ้ามี)
+  S->>S: state = running
   S->>I: go
   I->>I: execve
   I-->>S: socket ปิด = สำเร็จ, หรือ error กลับมา
-  S->>S: state = running, ส่งต่อ I/O และ signal
+  S->>S: ส่งต่อ I/O และ signal (ถ้า error ให้ state = created)
   I-->>S: จบการทำงาน (pidfd)
   S->>S: เก็บกวาด, state = exited หรือลบถ้า --rm
 ```
@@ -167,10 +174,12 @@ sequenceDiagram
 ### ขั้นของ supervisor
 
 1. **ตรวจก่อนสร้าง**: option, euid, cgroup v2, namespace, overlayfs, ชนิด filesystem ของ store และ kernel 6.8 ขึ้นไป ล้มเหลวตรงนี้ไม่ทิ้งอะไรไว้
-2. **ชื่อ**: จองภายใต้ store lock ถ้าซ้ำให้ล้มเหลว ไม่ระบุให้สุ่ม
-3. **cgroup**: สร้าง `/sys/fs/cgroup/rocker/<id>` ใช้ติดตามและฆ่าทั้งกลุ่ม M1 ไม่ตั้ง limit
-4. **`clone3`** จาก main thread: `NEWPID | NEWNS | NEWUTS | NEWIPC | NEWNET | INTO_CGROUP | PIDFD` ลูกเรียกเฉพาะ function ที่ปลอดภัยหลัง fork แล้ว `execve("/proc/self/exe", "__init")` ทันที
-5. **เก็บกวาด** (ทุกเส้นทางหลังขั้น 3 รวมกรณี start ไม่สำเร็จ): `cgroup.kill`, รอ `populated 0`, ลบ cgroup, เขียน state หรือลบ container
+2. **Signal**: เริ่มรับผ่าน `signalfd` ก่อนสร้าง container signal ที่มาระหว่างเตรียมจึงไม่ฆ่า supervisor แล้วทิ้งของค้าง
+3. **ชื่อ**: จองภายใต้ store lock ถ้าซ้ำให้ล้มเหลว ไม่ระบุให้สุ่ม
+4. **cgroup**: สร้าง `/sys/fs/cgroup/rocker/<id>` ใช้ติดตามและฆ่าทั้งกลุ่ม M1 ไม่ตั้ง limit
+5. **`clone3`** จาก main thread: `NEWPID | NEWNS | NEWUTS | NEWIPC | NEWNET | INTO_CGROUP | PIDFD` ลูกเรียกเฉพาะ function ที่ปลอดภัยหลัง fork แล้ว exec ตัวเองเป็น `__init` ทันที ผ่าน fd ของ mount แบบอ่านอย่างเดียว เพราะ container เข้าถึงไฟล์โปรแกรมที่สร้างมันผ่าน `/proc/<pid>/exe` ได้ และจะเขียนทับ `rocker` บน host ได้ถ้าไม่กัน
+6. **สถานะ**: เขียน `running` ก่อนส่ง `go` ไม่ใช่หลัง `execve` สำเร็จ เพื่อไม่ให้ container ที่รันไปแล้วค้างเป็น `created` เมื่อ supervisor ตายในช่วงนั้น ถ้า `execve` ล้มเหลวให้เขียนกลับเป็น `created`
+7. **เก็บกวาด** (ทุกเส้นทางหลังขั้น 4 รวมกรณี start ไม่สำเร็จ): `cgroup.kill`, ลบ cgroup โดยลองซ้ำจน process หมด (ไม่เกิน 10 วินาที), เขียน state หรือลบ container โฟลเดอร์ `/sys/fs/cgroup/rocker` คงไว้
 
 mount ทั้งหมดอยู่ใน namespace ของ container kernel จึงลบให้เมื่อ process สุดท้ายจบ
 
@@ -181,7 +190,7 @@ mount ทั้งหมดอยู่ใน namespace ของ container kern
 3. `unshare(CLONE_NEWCGROUP)` ต้องทำที่นี่ ไม่ใส่ใน `clone3` เพราะ kernel ใช้ cgroup ของผู้เรียกเป็นราก ซึ่งขณะนั้นยังเป็นของ supervisor
 4. ตั้ง hostname เป็น 12 ตัวแรกของ ID
 5. mount overlay ที่ `rootfs/` แบบ `nodev` ถ้า image มี diffID ซ้ำ ให้ใช้เฉพาะชั้นบนสุด เพราะ kernel ไม่รับ lowerdir ซ้ำ (`ELOOP` ทดลองแล้ว) และชั้นล่างที่ซ้ำไม่มีผลต่อเนื้อหา
-6. mount ตามรายการใน `InitSpec.mounts` ปลายทางเปิดด้วย `openat2(RESOLVE_IN_ROOT)` แล้ว `move_mount` ลง fd นั้น image ที่ทำ `/proc` เป็น symlink จึงพาไป mount บน host ไม่ได้
+6. mount ตามตารางนี้ รายการคงที่อยู่ใน `runtime::rootfs` ปลายทางเปิดด้วย `openat2(RESOLVE_IN_ROOT)` แล้ว `move_mount` ลง fd นั้น image ที่ทำ `/proc` เป็น symlink จึงพาไป mount บน host ไม่ได้
 
    | ปลายทาง | ชนิด |
    |---|---|
@@ -193,10 +202,10 @@ mount ทั้งหมดอยู่ใน namespace ของ container kern
 
 7. ปิดและตั้ง `/proc`, `/sys` เป็นอ่านอย่างเดียวตาม[การลดสิทธิ์](#การลดสิทธิ์) แล้ว `chdir(rootfs)`, `pivot_root(".", ".")`, `umount2(".", MNT_DETACH)`, `chdir("/")`
 8. ถ้าใช้ `-t`: เปิด PTY จาก devpts ของ container, `TIOCSCTTY`, ต่อเข้า stdio, bind เป็น `/dev/console`
-9. หา user จาก `/etc/passwd` และ `/etc/group` ใน container; สร้าง working dir ถ้าไม่มี แล้ว `chdir`
+9. หา user จาก `/etc/passwd` และ `/etc/group` ใน container; สร้าง working dir ถ้าไม่มี แล้ว `chdir` และตรวจว่ายังอยู่ใต้ราก
 10. ลด bounding set, `setgroups`, `setgid`, `setuid` แล้วตั้ง capability ที่เหลือ
 11. ตั้ง `PDEATHSIG=SIGKILL` **หลัง**ขั้น 10 เพราะการเปลี่ยน credential ล้างค่านี้ แล้วส่ง `ready` และรอ `go` ถ้า socket ปิดแสดงว่า supervisor ตายไปแล้ว ให้จบ
-12. คืน signal ทั้งหมดเป็นค่าเริ่มต้น หา executable แล้ว `execve`
+12. คืน signal ทั้งหมดเป็นค่าเริ่มต้น หา executable จาก `PATH` ของ container (เฉพาะรายการแบบ absolute) แล้ว `execve`
 
 M1 ไม่เปิด network: namespace ใหม่มีเพียง `lo` ที่ยังปิด และไม่เขียน `/etc/hosts` หรือ `/etc/resolv.conf` (REQ-011 ใน M2)
 
@@ -223,13 +232,13 @@ M1 ไม่เปิด network: namespace ใหม่มีเพียง `l
 
 ## I/O, TTY, signal และ exit code
 
-**ไม่ใช้ `-t`**: ต่อ stdout และ stderr ด้วย pipe แยกกัน มี thread คัดลอกตัวละ stream ไม่ส่ง fd ของ terminal ให้ container ตรง เพื่อให้โปรแกรมเห็นว่าไม่ใช่ TTY เหมือน Docker และ M3 ดัก log ได้ ตั้งเจ้าของ pipe เป็น user ของ container เพื่อให้เปิด `/dev/stdout` ได้ ไม่ใช้ `-i` ให้ stdin เป็น `/dev/null` หลัง PID 1 จบ ต้องอ่าน output จน EOF ก่อนออก
+**ไม่ใช้ `-t`**: ต่อ stdout และ stderr ด้วย pipe แยกกัน มี thread คัดลอกตัวละ stream ไม่ส่ง fd ของ terminal ให้ container ตรง เพื่อให้โปรแกรมเห็นว่าไม่ใช่ TTY เหมือน Docker และ M3 ดัก log ได้ ตั้งเจ้าของ pipe เป็น user ของ container เพื่อให้เปิด `/dev/stdout` ได้ ไม่ใช้ `-i` ให้ stdin เป็น `/dev/null` ของ container ไม่ใช่ของ host เพราะ `chmod /dev/stdin` จะไปแก้ของ host ถ้าผู้อ่าน output ปิดไป (เช่น `| head`) ให้ปิด pipe เพื่อให้ container รู้ หลัง PID 1 จบ ต้องอ่าน output จน EOF ก่อนออก
 
-**ใช้ `-t`**: supervisor รับ PTY master ผ่าน `SCM_RIGHTS`, ตั้งขนาดก่อน `go`, ปรับตาม `SIGWINCH` ถ้าใช้ `-i` ร่วมด้วยต้องมี terminal ไม่เช่นนั้นออก 125 เปลี่ยน terminal ของ host เป็น raw mode ผ่าน guard ที่คืนค่าใน `Drop` และออกจากโปรแกรมด้วยการ return จาก `main` เท่านั้น เพราะ `process::exit` ไม่เรียก `Drop`
+**ใช้ `-t`**: supervisor รับ PTY master ผ่าน `SCM_RIGHTS`, ตั้งขนาดก่อน `go`, ปรับตาม `SIGWINCH` ถ้าเขียน output ไม่ได้ให้ถือเหมือนปิด terminal ถ้าใช้ `-i` ร่วมด้วยต้องมี terminal ไม่เช่นนั้นออก 125 เปลี่ยน terminal ของ host เป็น raw mode ผ่าน guard ที่คืนค่าใน `Drop` และออกจากโปรแกรมด้วยการ return จาก `main` เท่านั้น เพราะ `process::exit` ไม่เรียก `Drop`
 
 **Signal**: ส่งต่อ `HUP INT QUIT TERM USR1 USR2` ถึง PID 1 ด้วย pidfd container อยู่คนละ session จึงไม่ได้รับ Ctrl-C ซ้ำสองทาง PID 1 ที่ไม่ได้ตั้ง handler จะไม่ตอบสนองต่อ `TERM` และ `INT` ซึ่งเป็นพฤติกรรมของ kernel เช่น `run alpine sleep 100` กด Ctrl-C แล้วไม่หยุด จึงนับ `INT` และ `TERM` รวมกัน ครั้งที่ 1 และ 2 ส่งต่ออย่างเดียว ครั้งที่ 3 เขียน `cgroup.kill` และจบด้วย 137 (AC-002-12) เมื่อใช้ `-t` Ctrl-C เป็น byte ที่เข้า PTY จึงไม่นับเอง
 
-**ปิด terminal** (AC-002-13): เมื่อได้ `SIGHUP` ให้ส่งต่อแล้วจับเวลา 10 วินาที ถ้ายังไม่จบให้ `cgroup.kill` เผื่อเก็บกวาดไว้ 2 วินาที การอ่าน terminal แล้วได้ `EIO` ให้ถือเหมือนได้ `SIGHUP` เพราะ `sudo` ที่คั่นอยู่อาจไม่ส่ง signal ต่อ ถ้า `SIGHUP` ถูกตั้งให้ข้ามมาก่อน (`nohup`) ให้คงตามนั้น output ที่เขียนไม่ได้ต้องไม่ทำให้ supervisor จบก่อนเก็บกวาด
+**ปิด terminal** (AC-002-13): เมื่อได้ `SIGHUP` ให้ส่งต่อแล้วจับเวลา 10 วินาที ถ้ายังไม่จบให้ `cgroup.kill` เผื่อเก็บกวาดไว้ 2 วินาที `poll` ของ terminal ที่ได้ `POLLHUP` ให้ถือเหมือนได้ `SIGHUP` ใช้ได้แม้ไม่มี `-i` เพราะ `sudo` ที่คั่นอยู่อาจไม่ส่ง signal ต่อ ถ้า `SIGHUP` ถูกตั้งให้ข้ามมาก่อน (`nohup`) ให้คงตามนั้น output ที่เขียนไม่ได้ต้องไม่ทำให้ supervisor จบก่อนเก็บกวาด
 
 **Exit code**
 
@@ -298,13 +307,13 @@ Git ตั้ง `core.autocrlf=true` จึงต้องมี `.gitattribute
 | 2. user namespace | ผู้ใช้ปกติผ่าน `unshare -Ur...` | overlay, whiteout, mount, `pivot_root` ใช้ `userxattr` แทน `trusted.*` เฉพาะใน test |
 | 3. root | root | cgroup, owner จริง, `trusted.*`, device และ AC แบบ end-to-end |
 
-ระดับ 2 ทดสอบเฉพาะ function ภายใน ไม่ได้แปลว่า rocker รองรับ rootless ระดับ 3 ใช้ `#[ignore = "requires root"]` เพื่อให้ `cargo test` ปกติผ่านโดยไม่ต้องใช้ root และไม่ข้ามแบบเงียบๆ
+ระดับ 2 รันทุกคำสั่งผ่าน binary `rocker-userns` ซึ่งไม่ใช้ cgroup และใช้ `userxattr` สถานการณ์ใน `tests/common/scenarios.rs` ใช้ร่วมกับระดับ 3 ไม่ได้แปลว่า rocker รองรับ rootless ระดับ 3 ใช้ `#[ignore = "requires root"]` เพื่อให้ `cargo test` ปกติผ่านโดยไม่ต้องใช้ root และไม่ข้ามแบบเงียบๆ
 
 ระดับ 3 ผู้ใช้รันเองใน terminal: build ด้วยผู้ใช้ปกติ แล้วใช้ `sudo` เรียกเฉพาะ test binary agent รันเองไม่ได้ ผลจึงถือว่ายังไม่พิสูจน์จนกว่าผู้ใช้จะรัน test ที่ต่อ registry จริงใช้ `#[ignore = "needs the internet"]` และไม่ต้องใช้ root
 
 ```bash
 export CARGO_TARGET_DIR=$HOME/.cache/rocker-target
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- --ignored --test-threads=1
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- --ignored
 ```
 
 ## ตาราง AC
@@ -333,12 +342,12 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 | 002-11 | เก็บกวาดทุกเส้นทาง | 3 |
 | 002-12 | นับ signal, `cgroup.kill` | 3 |
 | 002-13 | จับเวลาหลัง `SIGHUP`, `EIO` ของ terminal | 3 และตรวจด้วยมือ |
-| 003-1 | `images/*/meta.json` และ config | 3 |
+| 003-1 | `images/*/meta.json` และ config | 1 |
 | 003-2 | `state.json`, การกู้สถานะ | 3 |
 | 003-3, 003-4 | supervisor lock, `cgroup.kill` | 3 |
 | 003-5 | ตรวจ container ภายใต้ store lock | 1 |
 | 003-6 | layer แชร์ตาม diffID, หา layer ที่ไม่มีใครอ้าง | 3 |
-| 003-7 | store ว่าง | 3 |
+| 003-7 | store ว่าง | 1 |
 | 004-1 | ตรวจ euid ก่อนเปิด store | 1 |
 | 004-2 | `--help`, `--version` ไม่แตะ store | 1 |
 | 004-3 | `preflight` รับ path ของ host เป็นพารามิเตอร์ | 1 |
@@ -368,7 +377,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 | `FROM scratch` | image คือรายการ diffID ซึ่งว่างได้ใน data model แต่ overlayfs ไม่รับ mount ที่ไม่มี layer ล่าง M2 ต้องเพิ่มโฟลเดอร์ว่างหนึ่งชั้น; M1 ปฏิเสธ image ที่ไม่มี layer |
 | stage ชั่วคราวไม่มี tag | `images/` ไม่ขึ้นกับ `refs.json`; M2 ต้องเพิ่ม build ที่กำลังทำเป็นผู้อ้าง เพื่อไม่ให้ `rmi` ลบ layer |
 | `COPY --from=<image>` | mount layer ของ image นั้นใน namespace ชั่วคราว; แบบอ่านอย่างเดียวต้องมีอย่างน้อยสองชั้น ถ้ามีชั้นเดียวอ่านจาก `diff/` ตรง |
-| `RUN --mount`, `VOLUME`, `-v` | `InitSpec.mounts` เป็นรายการต่อการรัน ทำหลัง overlay และก่อน `pivot_root` ขณะยังเห็น path ของ host จึงเพิ่มชนิด bind ได้ เนื้อหาอยู่คนละ mount ไม่ลง `upper/` |
+| `RUN --mount`, `VOLUME`, `-v` | เพิ่มรายการ mount ต่อการรันใน `InitSpec` ทำหลัง overlay และก่อน `pivot_root` ขณะยังเห็น path ของ host จึงเพิ่มชนิด bind ได้ เนื้อหาอยู่คนละ mount ไม่ลง `upper/` |
 | จุด mount เปล่าใน layer | โฟลเดอร์ปลายทางที่สร้างใหม่ **ติดอยู่ใน `upper/`** รวม `/proc`, `/dev`, `/sys` M2 ต้องลบออกก่อน commit |
 | cache mount, volume | เพิ่มโฟลเดอร์ระดับเดียวกับ `layers/` |
 | `HEALTHCHECK`, `ONBUILD`, `SHELL`, `STOPSIGNAL` | เก็บ config เป็น bytes เดิม; ผู้รันตรวจตามรอบอยู่ใน ADR-0001 |
@@ -419,10 +428,17 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 
 - เจ้าของไฟล์, device, file capability, `trusted.overlay.opaque` กับ overlay ปกติ และคำสั่ง `rocker pull` ทั้งกับ registry จำลองและ Docker Hub
 
-ยังไม่พิสูจน์:
+จากโค้ดขั้นที่ 5-11 บน kali-linux และ Ubuntu-24.04 โดยไม่ใช้ root (ระดับ 1-2):
 
-- ส่วนของขั้นที่ 5 เป็นต้นไป: `CLONE_INTO_CGROUP`, `cgroup.kill`, `sysfs` และ `cgroup2` ใน container, การลดสิทธิ์
-- พฤติกรรมหลัง `wsl --shutdown` และหลังปิด terminal ที่มี `sudo` คั่น
+- ทุกคำสั่งของ M1 ผ่าน user namespace: overlay, `sysfs`, `cgroup2`, `mqueue`, การลดสิทธิ์, exit code, signal, TTY, ปิด terminal, การกู้สถานะ และรัน 5 container พร้อมกัน
+
+ยังไม่พิสูจน์จนกว่าผู้ใช้จะรัน `tests/m1_root.rs` ฉบับปัจจุบันด้วย root:
+
+- `CLONE_INTO_CGROUP`, `cgroup.kill`, `rm -f`, การสร้าง device, `nodev` กับ device จริง, `-u` ที่ไม่ใช่ root, `/proc/sys` อ่านอย่างเดียวเมื่อเป็น root จริง และการรัน Alpine
+
+ต้องตรวจด้วยมือ:
+
+- ใช้ shell โต้ตอบผ่าน `sudo` ใน terminal จริง, ปิดหน้าต่าง terminal และ `wsl --shutdown`
 
 ## การตัดสินใจของผู้ใช้
 
