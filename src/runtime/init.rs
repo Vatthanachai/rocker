@@ -201,7 +201,11 @@ fn drop_privileges(user: &User, privilege: Privilege) -> io::Result<()> {
 
     // Not allowed in a user namespace made by an ordinary user.
     if privilege == Privilege::Root {
-        let groups: Vec<Gid> = user.groups.iter().map(|gid| Gid::from_raw(*gid)).collect();
+        // The group of the process is one of them too. Otherwise a program could
+        // lose access that a file denies to its group.
+        let own = Some(user.gid).filter(|gid| !user.groups.contains(gid));
+        let groups = own.iter().chain(&user.groups);
+        let groups: Vec<Gid> = groups.map(|gid| Gid::from_raw(*gid)).collect();
         rustix::thread::set_thread_groups(&groups)?;
     }
     let (uid, gid) = (Uid::from_raw(user.uid), Gid::from_raw(user.gid));

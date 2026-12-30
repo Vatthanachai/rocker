@@ -75,6 +75,37 @@ fn commands_of_a_build_are_restricted() {
     assert!(built.contains(&run), "{built} {run}");
 }
 
+/// Root gets the groups that list it, as with Docker.
+#[test]
+#[ignore = "requires root"]
+fn supplementary_groups_come_from_the_image() {
+    let rocker = Rocker::new(Privilege::Root);
+    let groups = "root:x:0:root\nbin:x:1:root,bin,daemon\nwheel:x:10:root,app\nvideo:x:27:root\n\
+                  other:x:50:x\nown:x:1001:\n";
+    let layer = Layer::new().file("etc/group", groups).finish();
+    let config = json!({"Env": ["PATH=/bin"]});
+    let image = rocker.image("groups", config, &[tools_layer(), layer]);
+    let show = "while read name value; do [ $name != Groups: ] || echo $value; done \
+                < /proc/self/status";
+    let dockerfile = format!(
+        "FROM {image}\nRUN {show}\nUSER app\nRUN {show}\nUSER app:other\nRUN {show}\n\
+         USER 5:6\nRUN {show}"
+    );
+    let output = rocker.build(&dockerfile).ok();
+    let shown: Vec<&str> = output.lines().filter(|l| !l.starts_with('[')).collect();
+    let expected = ["0 1 10 27", "10 1001", "50", "6"];
+    assert_eq!(shown[..4], expected, "{output}");
+    for (user, expected) in [None, Some("app"), Some("app:other"), Some("5:6")]
+        .into_iter()
+        .zip(expected)
+    {
+        let mut args = vec!["run", "--rm"];
+        args.extend(user.iter().flat_map(|user| ["-u", user]));
+        args.extend([image.as_str(), "sh", "-c", show]);
+        assert_eq!(rocker.rocker(&args).ok(), format!("{expected}\n"));
+    }
+}
+
 /// The digest of a layer has to stand for all of its content.
 #[test]
 #[ignore = "requires root"]
