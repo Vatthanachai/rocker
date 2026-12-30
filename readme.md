@@ -6,7 +6,7 @@ Container software แบบ Docker ที่เขียนด้วย Rust �
 
 ## สถานะ
 
-โค้ดของ M1 ครบแล้ว: `pull`, `run` แบบ foreground, `images`, `rmi`, `ps` และ `rm` root test ผ่าน 40/40 ทั้งบน kali-linux และ Ubuntu-24.04 และการตรวจด้วยมือผ่านครบ เมื่อ 2026-12-30 ยังไม่มี `build` และ network ใน container ดูขอบเขตใน [requirement](docs/requirements/rocker-v1.md) และการออกแบบใน [design](docs/design/rocker-m1.md)
+โค้ดของ M1 ครบแล้ว: `pull`, `run` แบบ foreground, `images`, `rmi`, `ps` และ `rm` root test ผ่าน 40/40 ทั้งบน kali-linux และ Ubuntu-24.04 และการตรวจด้วยมือผ่านครบ เมื่อ 2026-12-30 กำลังทำ M2a: มี `build` แบบ stage เดียวและ `inspect` แล้ว แต่ยังไม่มี network ใน container คำสั่ง `RUN` ที่ต้องใช้อินเทอร์เน็ตจึงยังไม่สำเร็จ ดูขอบเขตใน [requirement](docs/requirements/rocker-v1.md) และการออกแบบใน [design](docs/design/)
 
 ## สิ่งที่ต้องมี
 
