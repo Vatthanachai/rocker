@@ -6,6 +6,7 @@
 compile_error!("rocker runs on Linux only; on Windows, build and run it inside WSL2");
 
 pub mod cli;
+pub mod context;
 pub mod digest;
 pub mod dockerfile;
 pub mod engine;

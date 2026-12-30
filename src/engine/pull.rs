@@ -58,8 +58,7 @@ fn try_pull(
     let remote = session.resolve()?;
     let image = NewImage {
         id: remote.id,
-        manifest_digest: remote.digest,
-        manifest: remote.manifest,
+        manifest: Some((remote.digest.clone(), remote.manifest)),
         config: remote.config,
         diff_ids: remote
             .layers
@@ -100,7 +99,10 @@ fn try_pull(
             events(PullEvent::LayerComplete(&layer.diff_id));
         }
         staging.sync()?;
-        match store.lock()?.commit(&staging, &image, reference)? {
+        match store
+            .lock()?
+            .commit(&staging, &image, std::slice::from_ref(reference))?
+        {
             Commit::Done => break,
             // Removed by another command since the check above.
             Commit::MissingLayers(missing) => {
@@ -112,7 +114,7 @@ fn try_pull(
     }
     events(PullEvent::Finished {
         reference,
-        manifest: &image.manifest_digest,
+        manifest: &remote.digest,
     });
     Ok(image.id)
 }

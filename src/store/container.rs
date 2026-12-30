@@ -1,13 +1,12 @@
 //! Containers on disk. How they run is not known here.
 
 use std::fmt;
-use std::fs::{self, File, Permissions};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Gid, Uid};
 use serde::{Deserialize, Serialize};
 
+use super::build::prepare_upper;
 use super::files::{
     Context, create_dir, open_lock, read_json, replace, to_json, try_lock, write_new,
 };
@@ -222,22 +221,10 @@ impl StoreLock<'_> {
         for name in ["upper", "work", "rootfs"] {
             create_dir(&source.join(name))?;
         }
-        // On a merged directory overlayfs shows the attributes of the upper one,
-        // so the writable layer has to repeat those of the topmost image layer.
         let upper = source.join("upper");
-        let (mode, owner) = match config.diff_ids.last() {
-            Some(top) => {
-                let path = self.store.layer_diff(top);
-                let meta = fs::metadata(&path).context("inspect", &path)?;
-                (meta.mode() & 0o7777, Some((meta.uid(), meta.gid())))
-            }
-            None => (0o755, None),
-        };
-        if let Some((uid, gid)) = owner {
-            let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
-            rustix::fs::chown(&upper, Some(uid), Some(gid)).context("prepare", &upper)?;
-        }
-        fs::set_permissions(&upper, Permissions::from_mode(mode)).context("prepare", &upper)?;
+        let top = config.diff_ids.last();
+        let top = top.map(|top| self.store.layer_diff(top));
+        prepare_upper(&upper, top.as_deref())?;
 
         // Locked before anyone can see it, so that it never looks abandoned.
         let lock_path = source.join(LOCK_FILE);

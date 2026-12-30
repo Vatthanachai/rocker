@@ -1,6 +1,5 @@
 //! PID 1 of a container, until it becomes the command of the user.
 
-use std::convert::Infallible;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
@@ -14,6 +13,7 @@ use rustix::pty::OpenptFlags;
 use rustix::thread::{CapabilitySet, CapabilitySets};
 
 use super::channel::{InitChannel, InitError, StartFailure};
+use super::files::{FileTask, Worker};
 use super::user::{self, User};
 use super::{InitSpec, rootfs};
 use crate::{Privilege, sys};
@@ -43,17 +43,23 @@ pub fn main() -> ExitCode {
         return ExitCode::from(125);
     };
     let mut channel = InitChannel::new(socket);
-    let Err(error) = start(&mut channel);
-    // If the supervisor is gone there is nobody left to tell.
-    let _ = channel.fail(&error);
-    ExitCode::from(125)
+    match start(&mut channel) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // If the supervisor is gone there is nobody left to tell.
+            let _ = channel.fail(&error);
+            ExitCode::from(125)
+        }
+    }
 }
 
 fn setup(step: &str) -> impl FnOnce(io::Error) -> InitError {
     move |error| InitError::setup(step, &error)
 }
 
-fn start(channel: &mut InitChannel) -> Result<Infallible, InitError> {
+/// Only returns `Ok` after changing files, because a command replaces this
+/// process.
+fn start(channel: &mut InitChannel) -> Result<(), InitError> {
     sys::close_on_exec_from(sys::CHANNEL_FD).map_err(setup("close files"))?;
     let spec = channel
         .receive_spec()
@@ -64,6 +70,9 @@ fn start(channel: &mut InitChannel) -> Result<Infallible, InitError> {
     sys::unshare_cgroup().map_err(setup("create a cgroup namespace"))?;
     rustix::system::sethostname(spec.hostname.as_bytes())
         .map_err(|e| InitError::setup("set the host name", &e.into()))?;
+    if let Some(task) = &spec.files {
+        return change_files(channel, &spec, task);
+    }
     rootfs::enter(&spec)?;
     let terminal = if spec.tty {
         Some(open_terminal().map_err(setup("open a terminal"))?)
@@ -83,14 +92,44 @@ fn start(channel: &mut InitChannel) -> Result<Infallible, InitError> {
     give_stdio_to(&user, &spec).map_err(setup("change the owner of the output"))?;
     drop_privileges(&user, spec.privilege).map_err(setup("drop privileges"))?;
 
+    wait_for_go(channel, terminal)?;
+    Err(execute(&spec, &user))
+}
+
+fn wait_for_go(channel: &mut InitChannel, terminal: Option<OwnedFd>) -> Result<(), InitError> {
     // Changing the user resets this, so it has to come late.
     rustix::process::set_parent_process_death_signal(Some(Signal::KILL))
         .map_err(|e| InitError::setup("follow the supervisor", &e.into()))?;
     // Also notices a supervisor that died before the line above.
     channel
         .wait_for_go(terminal)
-        .map_err(setup("wait for the supervisor"))?;
-    Err(execute(&spec, &user))
+        .map_err(setup("wait for the supervisor"))
+}
+
+/// Does the work of a build step that runs no command.
+fn change_files(
+    channel: &mut InitChannel,
+    spec: &InitSpec,
+    task: &FileTask,
+) -> Result<(), InitError> {
+    let context = match task {
+        FileTask::Copy(copy) => Some(rootfs::open_context(&copy.context)?),
+        FileTask::CreateDirectory { .. } => None,
+    };
+    rootfs::enter_bare(spec)?;
+    let owner = find_user(task.owner())?;
+    let root = find_user("0:0")?;
+    drop_privileges(&root, spec.privilege).map_err(setup("drop privileges"))?;
+    wait_for_go(channel, None)?;
+    let worker = Worker {
+        uid: owner.uid,
+        gid: owner.gid,
+        privilege: spec.privilege,
+        context,
+    };
+    worker
+        .perform(task)
+        .map_err(|error| InitError::setup(error.action, &error.source))
 }
 
 /// Creates a terminal of the container, makes it the one of this session and

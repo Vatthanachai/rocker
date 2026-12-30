@@ -3,7 +3,9 @@
 
 mod cgroup;
 mod channel;
+mod files;
 mod init;
+mod mode;
 mod preflight;
 mod rootfs;
 mod supervisor;
@@ -18,9 +20,11 @@ use thiserror::Error;
 
 pub use cgroup::{kill_container, remove_cgroup};
 pub use channel::StartFailure;
+pub use files::{CopyEntry, CopySource, CopyTask, EntryKind, FileTask};
 pub use init::main as init_main;
+pub use mode::ModeChange;
 pub use preflight::{Host, HostError};
-pub use supervisor::{Prepared, Running, Supervisor, check_terminal};
+pub use supervisor::{Prepared, Running, StopPolicy, Supervisor, check_terminal};
 
 use crate::Privilege;
 
@@ -49,6 +53,9 @@ pub struct InitSpec {
     pub stdin: bool,
     /// Give the container its own terminal instead of pipes.
     pub tty: bool,
+    /// Change files instead of running a command. Everything that concerns the
+    /// command is ignored then.
+    pub files: Option<FileTask>,
 }
 
 /// Why a container could not be run.

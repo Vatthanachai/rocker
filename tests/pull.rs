@@ -74,7 +74,7 @@ fn stores_a_complete_image() {
     assert_eq!(lock.resolve(&reference).unwrap(), Some(id.clone()));
     let meta = lock.image(&id).unwrap().unwrap();
     assert_eq!(meta.diff_ids, published.diff_ids);
-    assert_eq!(meta.manifest_digest, published.top);
+    assert_eq!(meta.manifest_digest, Some(published.top));
     assert_eq!(meta.size, 7);
     let content = store.layer_diff(&published.diff_ids[1]).join("app");
     assert_eq!(fs::read_to_string(content).unwrap(), "one");

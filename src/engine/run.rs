@@ -9,7 +9,7 @@ use crate::Privilege;
 use crate::error::Error;
 use crate::reference::Reference;
 use crate::registry::Client;
-use crate::runtime::{self, Host, InitSpec, Supervisor};
+use crate::runtime::{self, Host, InitSpec, StopPolicy, Supervisor};
 use crate::store::{
     ContainerConfig, ContainerState, OwnedContainer, Status, Store, StoreLock, new_id,
 };
@@ -71,7 +71,7 @@ pub fn run(
                 let config = configure(&lock, store.privilege(), image, options)?;
                 // From here on a signal must not end this process, because
                 // nobody else would tidy up.
-                let supervisor = Supervisor::new()?;
+                let supervisor = Supervisor::new(StopPolicy::Forward)?;
                 let container = lock.create_container(&config)?;
                 break (supervisor, container, config);
             }
@@ -179,6 +179,7 @@ fn supervise(
         user: config.user.clone(),
         stdin: config.stdin,
         tty: config.tty,
+        files: None,
     };
     let prepared = supervisor.prepare(&config.id, &spec)?;
     let mut state = ContainerState {

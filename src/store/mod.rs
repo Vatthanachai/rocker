@@ -1,12 +1,14 @@
 //! Images and layers on disk. The layout is described in
-//! `docs/design/rocker-m1.md`.
+//! `docs/design/rocker-m1.md` and `docs/design/rocker-m2a.md`.
 //!
 //! Slow work happens in a [`Staging`] directory without any lock. Its result
 //! becomes visible through renames while the [`StoreLock`] is held.
 
+mod build;
 mod compression;
 mod container;
 mod files;
+mod pack;
 mod unpack;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,11 +30,13 @@ use files::{
     Context, create_dir, open_lock, read_json, replace, sync_dir, to_json, try_lock, write_new,
 };
 
+pub use build::{Build, Step};
 pub use compression::decompress;
 pub use container::{
     Container, ContainerConfig, ContainerState, Containers, DamagedContainer, OwnedContainer,
     Status, new_id,
 };
+pub use pack::pack;
 pub use unpack::{UnpackError, unpack};
 
 /// Version of the on-disk layout.
@@ -81,6 +85,11 @@ pub enum StoreError {
         diff_id: Digest,
         source: UnpackError,
     },
+    #[error(
+        "{:?} cannot be part of an image, because names starting with \".wh.\" mark deleted files",
+        String::from_utf8_lossy(path)
+    )]
+    ReservedName { path: Vec<u8> },
 }
 
 /// All images and layers of this machine.
@@ -101,13 +110,15 @@ pub struct StoreLock<'a> {
 /// Stored facts about an image, besides its original manifest and config.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageMeta {
-    /// Digest of the manifest or index the image was pulled by.
-    pub manifest_digest: Digest,
+    /// Digest of the manifest or index the image was pulled by. Images built
+    /// here have none before they are pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<Digest>,
     /// Uncompressed layer digests from bottom to top.
     pub diff_ids: Vec<Digest>,
     /// Total size of the unpacked layers in bytes.
     pub size: u64,
-    /// When the image was pulled.
+    /// When the image was pulled or built.
     pub pulled_at: jiff::Timestamp,
 }
 
@@ -124,8 +135,8 @@ pub struct Image {
 #[derive(Debug)]
 pub struct NewImage {
     pub id: Digest,
-    pub manifest_digest: Digest,
-    pub manifest: Vec<u8>,
+    /// Original manifest and the digest it was requested by, if it was pulled.
+    pub manifest: Option<(Digest, Vec<u8>)>,
     pub config: Vec<u8>,
     pub diff_ids: Vec<Digest>,
 }
@@ -278,6 +289,15 @@ impl StoreLock<'_> {
                 Ok(lock) => try_lock(&lock, &lock_path)?,
                 Err(_) => true,
             };
+            if abandoned && self.store.privilege == Privilege::Root {
+                // Its containers have ended together with it, so only the cgroup
+                // can be left. If that is still busy, the next start tries again.
+                if let Some(id) = build::container_id(&path)
+                    && crate::runtime::remove_cgroup(&id).is_err()
+                {
+                    continue;
+                }
+            }
             if abandoned {
                 // The owner may be removing it too. What remains is retried
                 // when the store is opened next.
@@ -336,10 +356,11 @@ impl StoreLock<'_> {
         read_json(&self.store.image(id).join(META_FILE))
     }
 
-    /// Adds an image with its staged layers and points `reference` at it.
+    /// Adds an image with its staged layers and points the names
+    /// at it.
     ///
-    /// The name is changed last. If anything fails before that, the image is
-    /// not available under it.
+    /// The names are changed last. If anything fails before that, the image is
+    /// not available under them.
     ///
     /// # Errors
     ///
@@ -348,7 +369,7 @@ impl StoreLock<'_> {
         &self,
         staging: &Staging,
         image: &NewImage,
-        reference: &Reference,
+        names: &[Reference],
     ) -> Result<Commit, StoreError> {
         let layers: BTreeSet<&Digest> = image.diff_ids.iter().collect();
         let missing: Vec<Digest> = layers
@@ -382,10 +403,12 @@ impl StoreLock<'_> {
             }
             let source = staging.path.join("image");
             create_dir(&source)?;
-            write_new(&source.join("manifest.json"), &image.manifest)?;
+            if let Some((_, manifest)) = &image.manifest {
+                write_new(&source.join("manifest.json"), manifest)?;
+            }
             write_new(&source.join("config.json"), &image.config)?;
             let meta = ImageMeta {
-                manifest_digest: image.manifest_digest.clone(),
+                manifest_digest: image.manifest.as_ref().map(|(digest, _)| digest.clone()),
                 diff_ids: image.diff_ids.clone(),
                 size,
                 pulled_at: jiff::Timestamp::now(),
@@ -398,8 +421,12 @@ impl StoreLock<'_> {
         }
 
         let mut refs = self.refs()?;
-        let previous = refs.insert(reference.to_string(), image.id.clone());
-        if previous.as_ref() != Some(&image.id) {
+        let mut changed = false;
+        for name in names {
+            let previous = refs.insert(name.to_string(), image.id.clone());
+            changed |= previous.as_ref() != Some(&image.id);
+        }
+        if changed {
             self.write_refs(&refs)?;
         }
         Ok(Commit::Done)
@@ -474,6 +501,7 @@ impl StoreLock<'_> {
             .readable
             .into_iter()
             .flat_map(|container| container.config.diff_ids)
+            .chain(self.layers_of_builds()?)
             .collect();
         for image in self.images()? {
             if image.id != *id {

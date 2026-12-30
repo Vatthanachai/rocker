@@ -78,13 +78,7 @@ impl<T, E: Into<std::io::Error>> Step<T> for std::result::Result<T, E> {
 /// Mounts everything and makes it the root of this process. Nothing of the host
 /// can be reached afterwards.
 pub(super) fn enter(spec: &InitSpec) -> Result<()> {
-    // Otherwise the mounts would also appear on the host.
-    rustix::mount::mount_change(
-        "/",
-        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
-    )
-    .step(|| "make mounts private".to_owned())?;
-
+    make_mounts_private()?;
     let root = mount_overlay(spec)?;
     let root = root.as_fd();
     mount_at(root, "proc", "proc", &[], DEFAULT_ATTRIBUTES)?;
@@ -98,7 +92,40 @@ pub(super) fn enter(spec: &InitSpec) -> Result<()> {
     for path in HIDDEN {
         hide(root, path)?;
     }
+    change_root(root)
+}
 
+/// Like [`enter`], but the image is all there is. Everything written to it,
+/// wherever that is, ends up in its writable layer.
+pub(super) fn enter_bare(spec: &InitSpec) -> Result<()> {
+    make_mounts_private()?;
+    let root = mount_overlay(spec)?;
+    change_root(root.as_fd())
+}
+
+/// Opens a directory of the host in a way that outlives [`enter_bare`],
+/// including what is mounted below it.
+pub(super) fn open_context(path: &Path) -> Result<OwnedFd> {
+    rustix::mount::open_tree(
+        CWD,
+        path,
+        OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | OpenTreeFlags::AT_RECURSIVE,
+    )
+    .step(|| format!("open the build context {}", path.display()))
+}
+
+fn make_mounts_private() -> Result<()> {
+    // Otherwise the mounts would also appear on the host.
+    rustix::mount::mount_change(
+        "/",
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )
+    .step(|| "make mounts private".to_owned())
+}
+
+fn change_root(root: BorrowedFd<'_>) -> Result<()> {
     // The old root ends up on top of the new one and is unmounted from there, so
     // the image needs no directory for it.
     rustix::process::fchdir(root).step(|| "enter the root file system".to_owned())?;

@@ -1,7 +1,7 @@
 //! SHA-256 content digests in the `sha256:<hex>` form used by OCI.
 
 use std::fmt::{self, Write as _};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,17 @@ impl Hasher {
             let _ = write!(hex, "{byte:02x}");
         }
         Digest(hex)
+    }
+}
+
+impl Write for Hasher {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

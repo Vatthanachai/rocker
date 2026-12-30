@@ -1,5 +1,6 @@
 //! Looks after a container from the outside, for as long as it runs.
 
+use std::cell::Cell;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -46,6 +47,18 @@ pub struct Supervisor {
     terminal: Option<OwnedFd>,
     /// Whether the container ends when the terminal is closed.
     follows_terminal: bool,
+    policy: StopPolicy,
+    /// First signal that asked to stop, with [`StopPolicy::Immediate`].
+    stopped_by: Cell<Option<Signal>>,
+}
+
+/// What a request to stop means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopPolicy {
+    /// The container decides, unless it is asked too often.
+    Forward,
+    /// The container is killed.
+    Immediate,
 }
 
 impl Supervisor {
@@ -56,7 +69,7 @@ impl Supervisor {
     /// # Errors
     ///
     /// Fails if the kernel refuses.
-    pub fn new() -> Result<Self, RuntimeError> {
+    pub fn new(policy: StopPolicy) -> Result<Self, RuntimeError> {
         let wanted: Vec<Signal> = FORWARDED
             .into_iter()
             .filter(|signal| !sys::is_ignored(*signal))
@@ -67,7 +80,35 @@ impl Supervisor {
             follows_terminal: wanted.contains(&Signal::HUP),
             signals: SignalFd::new(&wanted).context("receive signals")?,
             terminal: terminal::find().context("open the terminal")?,
+            policy,
+            stopped_by: Cell::new(None),
         })
+    }
+
+    /// The first signal that asked to stop, even if no container was running.
+    /// Only for [`StopPolicy::Immediate`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if signals cannot be received.
+    pub fn stopped_by(&self) -> Result<Option<Signal>, RuntimeError> {
+        while let Some(signal) = self.signals.next().context("receive signals")? {
+            self.note_stop(signal);
+        }
+        Ok(self.stopped_by.get())
+    }
+
+    /// Whether the signal ends the container right away.
+    fn note_stop(&self, signal: Signal) -> bool {
+        let stops = self.policy == StopPolicy::Immediate
+            && matches!(
+                signal,
+                Signal::HUP | Signal::INT | Signal::QUIT | Signal::TERM
+            );
+        if stops && self.stopped_by.get().is_none() {
+            self.stopped_by.set(Some(signal));
+        }
+        stops
     }
 
     /// Creates the processes and file systems of a container, up to the point
@@ -138,6 +179,7 @@ impl Supervisor {
             process,
             channel,
             streams,
+            changes_files: spec.files.is_some(),
         })
     }
 }
@@ -188,6 +230,7 @@ pub struct Prepared<'a> {
     process: Process,
     channel: SupervisorChannel,
     streams: Streams,
+    changes_files: bool,
 }
 
 impl<'a> Prepared<'a> {
@@ -198,12 +241,13 @@ impl<'a> Prepared<'a> {
     /// Fails if the command cannot be executed. Nothing is left running then.
     pub fn start(mut self) -> Result<Running<'a>, RuntimeError> {
         let _ = self.channel.send_go();
-        if let Answer::Failed(error) = self.channel.answer().context("start the command")? {
-            return Err(RuntimeError::Start {
-                kind: error.kind,
-                message: error.message(),
-            });
-        }
+        // Changing files takes time, in which signals must be noticed.
+        let report = if self.changes_files {
+            Some(self.channel)
+        } else {
+            check(self.channel.answer().context("start the command")?)?;
+            None
+        };
 
         let (raw_mode, input, outputs, controller) = match self.streams {
             Streams::Pipes {
@@ -260,7 +304,18 @@ impl<'a> Prepared<'a> {
             controller,
             open_outputs,
             finished,
+            report,
         })
+    }
+}
+
+fn check(answer: Answer) -> Result<(), RuntimeError> {
+    match answer {
+        Answer::Failed(error) => Err(RuntimeError::Start {
+            kind: error.kind,
+            message: error.message(),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -395,6 +450,8 @@ pub struct Running<'a> {
     open_outputs: usize,
     /// Gets one message for each output stream that has ended.
     finished: Receiver<()>,
+    /// Tells what went wrong when changing files.
+    report: Option<SupervisorChannel>,
 }
 
 impl Running<'_> {
@@ -403,7 +460,8 @@ impl Running<'_> {
     ///
     /// # Errors
     ///
-    /// Fails if the container cannot be watched any longer.
+    /// Fails if the container cannot be watched any longer, or if it should
+    /// change files and could not.
     pub fn wait(&mut self) -> Result<u8, RuntimeError> {
         let supervisor = self.supervisor;
         let terminal = supervisor.terminal.as_ref();
@@ -443,6 +501,10 @@ impl Running<'_> {
             }
             let mut hung_up = false;
             while let Some(signal) = supervisor.signals.next().context("receive signals")? {
+                if supervisor.note_stop(signal) {
+                    kill_at = Some(Instant::now());
+                    continue;
+                }
                 match signal {
                     Signal::HUP => hung_up = true,
                     Signal::INT | Signal::TERM => {
@@ -471,7 +533,9 @@ impl Running<'_> {
                 hung_up |= events.contains(PollFlags::IN);
                 unwritable = None;
             }
-            if hung_up {
+            if hung_up && supervisor.note_stop(Signal::HUP) {
+                kill_at = Some(Instant::now());
+            } else if hung_up {
                 self.process.signal(Signal::HUP);
                 kill_at.get_or_insert_with(|| Instant::now() + HANGUP_GRACE);
             }
@@ -493,6 +557,9 @@ impl Running<'_> {
             }
         }
         self.raw_mode = None;
+        if let Some(mut report) = self.report.take() {
+            check(report.answer().context("change files")?)?;
+        }
         Ok(code)
     }
 

@@ -28,7 +28,7 @@ use thiserror::Error;
 use crate::Privilege;
 
 /// Prefix of names that mark a deletion.
-const WHITEOUT: &[u8] = b".wh.";
+pub(super) const WHITEOUT: &[u8] = b".wh.";
 /// Marks its directory as hiding everything below it in lower layers.
 const OPAQUE: &[u8] = b".wh..wh..opq";
 /// Other names reserved by AUFS. They carry no content.
@@ -40,7 +40,7 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 
 /// Attribute that marks a directory as hiding the lower layers.
-fn opaque_attribute(privilege: Privilege) -> &'static str {
+pub(super) fn opaque_attribute(privilege: Privilege) -> &'static str {
     match privilege {
         Privilege::Root => "trusted.overlay.opaque",
         Privilege::Unprivileged => "user.overlay.opaque",
@@ -222,7 +222,7 @@ impl Metadata {
 
 /// Attributes under `trusted.` and `user.overlay.` would let a layer change how
 /// overlayfs interprets it.
-fn is_allowed_attribute(name: &str) -> bool {
+pub(super) fn is_allowed_attribute(name: &str) -> bool {
     name == "security.capability"
         || (name.starts_with("user.") && !name.starts_with("user.overlay."))
 }
