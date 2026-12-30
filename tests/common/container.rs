@@ -19,8 +19,9 @@ use super::registry::Registry;
 use super::{client, list};
 
 /// Programs of the host that the test image contains.
-const TOOLS: [&str; 12] = [
+const TOOLS: [&str; 13] = [
     "sh", "cat", "sleep", "id", "hostname", "ls", "mount", "mknod", "head", "env", "stty", "dd",
+    "date",
 ];
 
 pub struct Rocker {

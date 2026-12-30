@@ -638,6 +638,10 @@ pub fn root_in_the_container_is_restricted(rocker: &Rocker) {
     let ran = sh("mount -t tmpfs none /etc");
     assert_ne!(ran.code, Some(0), "{ran:?}");
 
+    // The current time, so that nothing would change if this worked.
+    let ran = sh("date -s \"$(date '+%Y-%m-%d %H:%M:%S.%N')\"");
+    assert_ne!(ran.code, Some(0), "{ran:?}");
+    assert!(ran.stderr.contains("not permitted"), "{ran:?}");
     // Writing the current value changes nothing, even if it worked.
     let ran = sh("read v < /proc/sys/kernel/panic; echo $v > /proc/sys/kernel/panic");
     assert_ne!(ran.code, Some(0), "{ran:?}");
@@ -709,6 +713,22 @@ pub fn the_container_has_the_usual_mounts(rocker: &Rocker) {
         .find(|line| line.split(' ').nth(4) == Some("/"))
         .unwrap();
     assert!(root.contains("nodev"), "{root}");
+    // Checked here because a user namespace refuses to write them anyway.
+    for path in [
+        "/proc/bus",
+        "/proc/fs",
+        "/proc/irq",
+        "/proc/sys",
+        "/proc/sysrq-trigger",
+        "/sys",
+    ] {
+        let options = output
+            .lines()
+            .find(|line| line.split(' ').nth(4) == Some(path))
+            .and_then(|line| line.split(' ').nth(5))
+            .unwrap_or_default();
+        assert!(options.starts_with("ro,"), "{path}: {options:?}");
+    }
     // The cgroup of the container is the root of what it can see.
     assert!(output.lines().any(|line| line == "0::/"), "{output}");
 }

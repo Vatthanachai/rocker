@@ -41,12 +41,34 @@ fn commands_that_need_root_change_nothing_without_it() {
     );
     let base = tempfile::tempdir().unwrap();
     let root = base.path().join("data");
-    let output = rocker(&root, &["pull", "alpine"]);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.starts_with("rocker: "), "{stderr}");
-    assert!(stderr.contains("root"), "{stderr}");
+    for (args, code) in [
+        (&["pull", "alpine"][..], 1),
+        (&["images"], 1),
+        (&["rmi", "alpine"], 1),
+        (&["ps", "-a"], 1),
+        (&["rm", "-f", "web"], 1),
+        // Other codes could come from the command in the container.
+        (&["run", "--rm", "alpine", "true"], 125),
+    ] {
+        let output = rocker(&root, args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("rocker: "), "{stderr}");
+        assert!(stderr.contains("root"), "{stderr}");
+    }
     assert!(!root.exists());
+}
+
+#[test]
+fn the_internal_command_is_not_for_users() {
+    let base = tempfile::tempdir().unwrap();
+    let output = rocker(base.path(), &["__init"]);
+    assert_eq!(output.status.code(), Some(125));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("internal")
+    );
 }
 
 #[test]
@@ -58,6 +80,12 @@ fn wrong_usage_exits_with_125() {
         &["pull"],
         &["pull", "--nope", "alpine"],
         &["pull", "a", "b"],
+        &["run"],
+        &["run", "--nope", "alpine"],
+        &["run", "-e"],
+        &["rm"],
+        &["rmi"],
+        &["ps", "extra"],
     ] {
         let output = rocker(base.path(), args);
         assert_eq!(output.status.code(), Some(125), "{args:?}");
