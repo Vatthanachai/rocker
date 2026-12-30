@@ -159,13 +159,20 @@ fn mount_overlay(spec: &InitSpec) -> Result<OwnedFd> {
 
 /// Opens a path below the new root. Symlinks of the image cannot lead outside.
 fn open_inside(root: BorrowedFd<'_>, path: &str) -> rustix::io::Result<OwnedFd> {
-    rustix::fs::openat2(
-        root,
-        path,
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
-    )
+    loop {
+        match rustix::fs::openat2(
+            root,
+            path,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        ) {
+            // The kernel asks for another try when something on the system was
+            // renamed or mounted during the lookup.
+            Err(Errno::AGAIN | Errno::INTR) => {}
+            result => return result,
+        }
+    }
 }
 
 fn attach(mount: BorrowedFd<'_>, target: BorrowedFd<'_>) -> rustix::io::Result<()> {
@@ -341,4 +348,48 @@ fn hide(root: BorrowedFd<'_>, path: &str) -> Result<()> {
         attach(mount.as_fd(), target.as_fd())
     };
     cover().step(|| format!("hide /{path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use super::*;
+
+    /// The kernel cannot follow `..` safely while anything on the system is
+    /// renamed, and then reports EAGAIN.
+    #[test]
+    fn renames_elsewhere_do_not_disturb_the_lookup() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        fs::create_dir_all(root.join("target/inner")).unwrap();
+        std::os::unix::fs::symlink("/../a/../../target", root.join("link")).unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        let root = File::open(root).unwrap();
+
+        let done = AtomicBool::new(false);
+        let failures: Vec<Errno> = thread::scope(|scope| {
+            scope.spawn(|| {
+                let (one, two) = (base.path().join("one"), base.path().join("two"));
+                fs::create_dir(&one).unwrap();
+                while !done.load(Ordering::Relaxed) {
+                    fs::rename(&one, &two).unwrap();
+                    fs::rename(&two, &one).unwrap();
+                }
+            });
+            let failures = (0..50_000)
+                .filter_map(|_| open_inside(root.as_fd(), "link/inner").err())
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            failures
+        });
+        assert!(
+            failures.is_empty(),
+            "{} times, first {:?}",
+            failures.len(),
+            failures[0]
+        );
+    }
 }
