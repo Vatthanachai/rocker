@@ -313,8 +313,8 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 
 | AC | รองรับด้วย | ระดับ |
 |---|---|---|
-| 001-1, 001-2 | `reference`, flow pull | 3 (ส่วน pull ผ่านแล้วกับ registry จริงโดยไม่ใช้ root) |
-| 001-3 | challenge ทั่วไป, media type ของ OCI และ Docker | 3 (เหมือนข้างบน) |
+| 001-1, 001-2 | `reference`, flow pull | 3 (คำสั่ง `pull` ผ่านแล้วด้วย root; 001-1 ยังรอ `images`) |
+| 001-3 | challenge ทั่วไป, media type ของ OCI และ Docker | 3 (ผ่านกับ registry จริงโดยไม่ใช้ root; ยังไม่ได้รันด้วย root กับ registry อื่นนอกจาก Docker Hub) |
 | 001-4 | `refs.json` แก้เป็นขั้นสุดท้าย, error มีชื่อเต็ม | 1 |
 | 001-5 | ตรวจ digest ก่อนแตก และ diffID หลังแตก | 1 |
 | 001-6 | `tmp/` ที่มีล็อก, `rename` | 1 |
@@ -415,9 +415,12 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- -
 - build ด้วย crate ใน ADR-0003 ได้ทั้งสอง distro
 - แตก layer อันตราย, whiteout ผ่าน overlayfs จริง, pull จาก registry จำลองและจาก registry จริง 5 เจ้า
 
+ผู้ใช้รันด้วย root เมื่อ 2026-12-30 ผ่าน 4/4 ทั้งบน kali-linux และ Ubuntu-24.04 (`tests/m1_root.rs` ที่ commit `9ebecc8`):
+
+- เจ้าของไฟล์, device, file capability, `trusted.overlay.opaque` กับ overlay ปกติ และคำสั่ง `rocker pull` ทั้งกับ registry จำลองและ Docker Hub
+
 ยังไม่พิสูจน์:
 
-- `tests/m1_root.rs`: เจ้าของไฟล์, device, file capability, `trusted.overlay.opaque` และคำสั่ง `rocker pull` ในฐานะ root
 - ส่วนของขั้นที่ 5 เป็นต้นไป: `CLONE_INTO_CGROUP`, `cgroup.kill`, `sysfs` และ `cgroup2` ใน container, การลดสิทธิ์
 - พฤติกรรมหลัง `wsl --shutdown` และหลังปิด terminal ที่มี `sudo` คั่น
 

@@ -37,7 +37,7 @@ Test ที่ต่อ registry จริง (ใช้อินเทอร์
 cargo test --test live_registry -- --ignored
 ```
 
-Test ที่ต้องใช้ root ให้รันเองใน terminal ตัว build ใช้ผู้ใช้ปกติ มีเพียง test binary ที่รันผ่าน `sudo` ใช้ข้อมูลในโฟลเดอร์ชั่วคราว ไม่แตะ `/var/lib/rocker` และมีหนึ่งข้อที่ใช้อินเทอร์เน็ต **คำสั่งนี้ยังไม่ได้รันด้วย root จริง**
+Test ที่ต้องใช้ root ให้รันเองใน terminal ตัว build ใช้ผู้ใช้ปกติ มีเพียง test binary ที่รันผ่าน `sudo` ใช้ข้อมูลในโฟลเดอร์ชั่วคราว ไม่แตะ `/var/lib/rocker` และมีหนึ่งข้อที่ใช้อินเทอร์เน็ต ผู้ใช้รันผ่านครบ 4 ข้อทั้งบน kali-linux และ Ubuntu-24.04 เมื่อ 2026-12-30
 
 ```bash
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sudo cargo test --test m1_root -- --ignored --test-threads=1
