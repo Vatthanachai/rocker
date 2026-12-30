@@ -4,7 +4,7 @@
 อัปเดตล่าสุด: 2026-12-30
 อ้างอิง: [requirement](../requirements/rocker-v1.md) REQ-006, 007, 008, 010, 011, 025 และ AC-018-3, [design M1](rocker-m1.md), [ADR-0004](../adr/0004-container-network.md)
 
-ความคืบหน้า: เขียนโค้ดแล้วทุกส่วนยกเว้น REQ-011 ซึ่งรอผู้ใช้เลือกใน ADR-0004 จนกว่าจะถึงตอนนั้น `RUN` ไม่มี network
+ความคืบหน้า (2026-12-30): เขียนโค้ดแล้วทุกส่วน network (REQ-011) อยู่ใน `src/runtime/network/` test ผ่านบน kali-linux แบบไม่ใช้ root เหลือ: ยืนยันบน Ubuntu-24.04, รันชุด network ซ้ำ, `tests/live_network.rs` (ใช้อินเทอร์เน็ต), อัปเดตเอกสารนี้ ADR-0004 และ `readme.md` ให้ตรงกับโค้ด และให้ผู้ใช้รัน root test
 
 ## ภาพรวม
 

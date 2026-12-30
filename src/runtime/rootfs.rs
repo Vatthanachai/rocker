@@ -1,11 +1,15 @@
 //! Builds the file system a container sees. Runs inside its mount namespace,
 //! while the host is still visible.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
+use std::fs;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags};
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, Timespec, Timestamps, utimensat,
+};
 use rustix::io::Errno;
 use rustix::mount::{
     FsMountFlags, FsOpenFlags, MountAttrFlags, MountPropagationFlags, MoveMountFlags,
@@ -80,11 +84,18 @@ impl<T, E: Into<std::io::Error>> Step<T> for std::result::Result<T, E> {
 }
 
 /// Mounts everything and makes it the root of this process. Nothing of the host
-/// can be reached afterwards.
-pub(super) fn enter(spec: &InitSpec) -> Result<()> {
+/// can be reached afterwards. `etc` has the names and contents of files that
+/// appear in `/etc` but never in the writable layer.
+pub(super) fn enter(spec: &InitSpec, etc: &[(&str, String)]) -> Result<()> {
     make_mounts_private()?;
-    let root = mount_overlay(spec)?;
+    let places = make_places(spec, etc)?;
+    let root = mount_overlay(spec, places.layer.as_deref())?;
     let root = root.as_fd();
+    if places.layer.is_some() {
+        for (name, _) in etc {
+            mount_file(places.files.as_fd(), root, name).step(|| format!("mount /etc/{name}"))?;
+        }
+    }
     mount_at(root, "proc", "proc", &[], DEFAULT_ATTRIBUTES)?;
     mount_dev(root, spec.privilege)?;
     let read_only = DEFAULT_ATTRIBUTES | MountAttrFlags::MOUNT_ATTR_RDONLY;
@@ -103,8 +114,101 @@ pub(super) fn enter(spec: &InitSpec) -> Result<()> {
 /// wherever that is, ends up in its writable layer.
 pub(super) fn enter_bare(spec: &InitSpec) -> Result<()> {
     make_mounts_private()?;
-    let root = mount_overlay(spec)?;
+    let root = mount_overlay(spec, None)?;
     change_root(root.as_fd())
+}
+
+/// Files to mount, and an image layer with something to mount them on.
+struct Places {
+    /// A file system with the files at its top.
+    files: OwnedFd,
+    /// Goes above all other layers. Missing if `/etc` is no directory.
+    layer: Option<PathBuf>,
+}
+
+/// An image may lack the files, or have a symlink to nowhere instead. Making
+/// them in the writable layer would leave traces in a built image.
+fn make_places(spec: &InitSpec, etc: &[(&str, String)]) -> Result<Places> {
+    let make = || -> std::io::Result<Places> {
+        let options = [("mode", "755"), ("size", "1m")];
+        let files = new_mount("tmpfs", &options, DEFAULT_ATTRIBUTES)?;
+        // The image is mounted over it, so this needs no directory of its own.
+        rustix::mount::move_mount(
+            &files,
+            "",
+            CWD,
+            &spec.rootfs,
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+        )?;
+        for (name, content) in etc {
+            fs::write(spec.rootfs.join(name), content)?;
+        }
+        let layer = match image_etc(&spec.layers)? {
+            ImageEtc::Directory(meta) => {
+                let layer = make_layer(&spec.rootfs, etc)?;
+                // The uppermost directory decides what a merged one looks like.
+                copy_attributes(&meta, &layer.join("etc"), spec.privilege)?;
+                Some(layer)
+            }
+            ImageEtc::Missing => Some(make_layer(&spec.rootfs, etc)?),
+            ImageEtc::Other => None,
+        };
+        Ok(Places { files, layer })
+    };
+    make().step(|| "prepare the files in /etc".to_owned())
+}
+
+fn make_layer(parent: &Path, etc: &[(&str, String)]) -> std::io::Result<PathBuf> {
+    let layer = parent.join("layer");
+    fs::create_dir_all(layer.join("etc"))?;
+    for (name, _) in etc {
+        fs::write(layer.join("etc").join(name), "")?;
+    }
+    Ok(layer)
+}
+
+enum ImageEtc {
+    Missing,
+    Directory(fs::Metadata),
+    /// Nothing sensible can be done with such an image.
+    Other,
+}
+
+fn image_etc(layers: &[PathBuf]) -> std::io::Result<ImageEtc> {
+    for layer in layers {
+        match fs::symlink_metadata(layer.join("etc")) {
+            Ok(meta) if meta.is_dir() => return Ok(ImageEtc::Directory(meta)),
+            // How a layer says that it was deleted.
+            Ok(meta) if meta.file_type().is_char_device() => break,
+            Ok(_) => return Ok(ImageEtc::Other),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ImageEtc::Missing)
+}
+
+fn copy_attributes(from: &fs::Metadata, to: &Path, privilege: Privilege) -> std::io::Result<()> {
+    if privilege == Privilege::Root {
+        std::os::unix::fs::chown(to, Some(from.uid()), Some(from.gid()))?;
+    }
+    rustix::fs::chmod(to, Mode::from_raw_mode(from.mode()))?;
+    let time = Timespec {
+        tv_sec: from.mtime(),
+        tv_nsec: from.mtime_nsec(),
+    };
+    let times = Timestamps {
+        last_access: time,
+        last_modification: time,
+    };
+    Ok(utimensat(CWD, to, &times, AtFlags::empty())?)
+}
+
+/// Writes to it do not reach the writable layer.
+fn mount_file(files: BorrowedFd<'_>, root: BorrowedFd<'_>, name: &str) -> rustix::io::Result<()> {
+    let target = open_inside(root, &format!("etc/{name}"))?;
+    let name = CString::new(name).map_err(|_| Errno::INVAL)?;
+    attach(clone_mount(files, &name)?.as_fd(), target.as_fd())
 }
 
 /// Opens a directory of the host in a way that outlives [`enter_bare`],
@@ -138,8 +242,9 @@ fn change_root(root: BorrowedFd<'_>) -> Result<()> {
     rustix::process::chdir("/").step(|| "enter the root file system".to_owned())
 }
 
-fn mount_overlay(spec: &InitSpec) -> Result<OwnedFd> {
-    let mut lower: Vec<&Path> = Vec::new();
+/// `top` is a layer above those of the image.
+fn mount_overlay(spec: &InitSpec, top: Option<&Path>) -> Result<OwnedFd> {
+    let mut lower: Vec<&Path> = top.into_iter().collect();
     for layer in &spec.layers {
         // The kernel refuses duplicates, and a layer has no effect below itself.
         if !lower.contains(&layer.as_path()) {
@@ -383,7 +488,7 @@ fn hide(root: BorrowedFd<'_>, path: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File};
+    use std::fs::File;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 

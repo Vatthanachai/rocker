@@ -15,7 +15,7 @@ use rustix::thread::{CapabilitySet, CapabilitySets};
 use super::channel::{InitChannel, InitError, StartFailure};
 use super::files::{FileTask, Worker};
 use super::user::{self, User};
-use super::{InitSpec, rootfs};
+use super::{InitSpec, network, rootfs};
 use crate::{Privilege, sys};
 
 /// What root may do in a container: the default of Docker without `MKNOD`,
@@ -73,12 +73,18 @@ fn start(channel: &mut InitChannel) -> Result<(), InitError> {
     if let Some(task) = &spec.files {
         return change_files(channel, &spec, task);
     }
-    rootfs::enter(&spec)?;
-    let terminal = if spec.tty {
-        Some(open_terminal().map_err(setup("open a terminal"))?)
-    } else {
-        None
-    };
+    // Both need files of the host.
+    let network = network::create_interface().map_err(setup("create the network interface"))?;
+    let etc = [
+        ("resolv.conf", network::resolv_conf(&host_resolver()?)),
+        ("hosts", network::hosts(&spec.hostname)),
+    ];
+    rootfs::enter(&spec, &etc)?;
+    // In the order in which the supervisor expects them.
+    let mut files = vec![network];
+    if spec.tty {
+        files.push(open_terminal().map_err(setup("open a terminal"))?);
+    }
     if !spec.stdin && !spec.tty {
         // From here and not from the host, whose device could be changed through
         // it.
@@ -92,17 +98,29 @@ fn start(channel: &mut InitChannel) -> Result<(), InitError> {
     give_stdio_to(&user, &spec).map_err(setup("change the owner of the output"))?;
     drop_privileges(&user, spec.privilege).map_err(setup("drop privileges"))?;
 
-    wait_for_go(channel, terminal)?;
+    wait_for_go(channel, files)?;
     Err(execute(&spec, &user))
 }
 
-fn wait_for_go(channel: &mut InitChannel, terminal: Option<OwnedFd>) -> Result<(), InitError> {
+/// Settings of the resolver of the host. It works without any.
+fn host_resolver() -> Result<String, InitError> {
+    match fs::read("/etc/resolv.conf") {
+        Ok(content) => Ok(String::from_utf8_lossy(&content).into_owned()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(InitError::setup(
+            "read /etc/resolv.conf of the host",
+            &error,
+        )),
+    }
+}
+
+fn wait_for_go(channel: &mut InitChannel, files: Vec<OwnedFd>) -> Result<(), InitError> {
     // Changing the user resets this, so it has to come late.
     rustix::process::set_parent_process_death_signal(Some(Signal::KILL))
         .map_err(|e| InitError::setup("follow the supervisor", &e.into()))?;
     // Also notices a supervisor that died before the line above.
     channel
-        .wait_for_go(terminal)
+        .wait_for_go(files)
         .map_err(setup("wait for the supervisor"))
 }
 
@@ -120,7 +138,7 @@ fn change_files(
     let owner = find_user(task.owner())?;
     let root = find_user("0:0")?;
     drop_privileges(&root, spec.privilege).map_err(setup("drop privileges"))?;
-    wait_for_go(channel, None)?;
+    wait_for_go(channel, Vec::new())?;
     let worker = Worker {
         uid: owner.uid,
         gid: owner.gid,

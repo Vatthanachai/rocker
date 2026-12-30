@@ -4,6 +4,7 @@
 pub mod builds;
 pub mod container;
 pub mod layer;
+pub mod network;
 pub mod registry;
 pub mod scenarios;
 pub mod terminal;

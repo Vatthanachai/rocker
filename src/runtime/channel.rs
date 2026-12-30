@@ -22,6 +22,8 @@ use super::InitSpec;
 const READY: u8 = b'r';
 const GO: u8 = b'g';
 const FAILED: u8 = b'e';
+/// The interface and the terminal of a container.
+const MAX_FILES: usize = 2;
 
 /// Why a container did not start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,9 +65,9 @@ impl InitError {
 /// Answer of init.
 #[derive(Debug)]
 pub(super) enum Answer {
-    /// Everything is prepared. Comes with the controlling side of the terminal
-    /// if the container has one.
-    Ready(Option<OwnedFd>),
+    /// Everything is prepared. Comes with what [`InitChannel::wait_for_go`] was
+    /// given.
+    Ready(Vec<OwnedFd>),
     Failed(InitError),
     /// The socket was closed: the command runs, or init has died.
     Closed,
@@ -106,7 +108,7 @@ impl SupervisorChannel {
     /// Waits for init.
     pub(super) fn answer(&mut self) -> io::Result<Answer> {
         let mut kind = [0];
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FILES))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         let received = rustix::net::recvmsg(
             &self.0,
@@ -119,13 +121,14 @@ impl SupervisorChannel {
             Err(Errno::CONNRESET) => 0,
             received => received?.bytes,
         };
-        let terminal = control.drain().find_map(|message| match message {
-            RecvAncillaryMessage::ScmRights(mut files) => files.next(),
+        let files = control.drain().filter_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(files) => Some(files),
             _ => None,
         });
+        let files = files.flatten().collect();
         match (length, kind[0]) {
             (0, _) => Ok(Answer::Closed),
-            (_, READY) => Ok(Answer::Ready(terminal)),
+            (_, READY) => Ok(Answer::Ready(files)),
             (_, FAILED) => {
                 let mut json = Vec::new();
                 self.0.read_to_end(&mut json)?;
@@ -149,13 +152,13 @@ impl InitChannel {
         Ok(serde_json::from_slice(&json)?)
     }
 
-    /// Says that everything is prepared and waits for permission to start. Fails
-    /// if the supervisor is gone.
-    pub(super) fn wait_for_go(&mut self, terminal: Option<OwnedFd>) -> io::Result<()> {
-        let files: Vec<BorrowedFd<'_>> = terminal.iter().map(AsFd::as_fd).collect();
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    /// Says that everything is prepared, hands over files, and waits for
+    /// permission to start. Fails if the supervisor is gone.
+    pub(super) fn wait_for_go(&mut self, files: Vec<OwnedFd>) -> io::Result<()> {
+        let borrowed: Vec<BorrowedFd<'_>> = files.iter().map(AsFd::as_fd).collect();
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FILES))];
         let mut control = SendAncillaryBuffer::new(&mut space);
-        if !files.is_empty() && !control.push(SendAncillaryMessage::ScmRights(&files)) {
+        if !files.is_empty() && !control.push(SendAncillaryMessage::ScmRights(&borrowed)) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         rustix::net::sendmsg(
@@ -164,7 +167,7 @@ impl InitChannel {
             &mut control,
             SendFlags::NOSIGNAL,
         )?;
-        drop(terminal);
+        drop(files);
         self.0.read_exact(&mut [0])
     }
 

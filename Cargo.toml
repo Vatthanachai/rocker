@@ -17,6 +17,12 @@ name = "rocker-userns"
 path = "tests/bin/userns.rs"
 test = false
 
+# Goes into test images, to use the network from inside a container.
+[[bin]]
+name = "rocker-net"
+path = "tests/bin/net.rs"
+test = false
+
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.2.0"
@@ -40,6 +46,12 @@ ruzstd = "0.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+smoltcp = { version = "0.14.0", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+] }
 tar = { version = "0.4.47", default-features = false }
 thiserror = "2.0.27"
 ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }

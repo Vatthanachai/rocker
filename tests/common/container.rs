@@ -311,16 +311,33 @@ fn build_tools_layer() -> Vec<u8> {
             "root:x:0:0::/root:/bin/sh\napp:x:1000:1001::/home/app:/bin/sh\n",
         )
         .file("etc/group", "root:x:0:\nextra:x:1500:app\n");
-    let mut libraries = BTreeSet::new();
-    for tool in TOOLS {
-        let path = ["/usr/bin", "/bin", "/usr/sbin"]
+    let programs = TOOLS.map(|tool| {
+        ["/usr/bin", "/bin", "/usr/sbin"]
             .map(|directory| Path::new(directory).join(tool))
             .into_iter()
             .find(|path| path.exists())
-            .unwrap();
-        let content = fs::read(&path).unwrap();
-        layer = add_program(layer, &format!("bin/{tool}"), &content);
-        let output = Command::new("ldd").arg(&path).output().unwrap();
+            .unwrap()
+    });
+    layer = add_programs(layer, &programs);
+    layer.finish()
+}
+
+/// The program `rocker-net`.
+pub fn network_layer() -> Vec<u8> {
+    static LAYER: OnceLock<Vec<u8>> = OnceLock::new();
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_rocker-net"));
+    LAYER
+        .get_or_init(|| add_programs(Layer::new(), &[program]).finish())
+        .clone()
+}
+
+fn add_programs(mut layer: Layer, programs: &[PathBuf]) -> Layer {
+    let mut libraries = BTreeSet::new();
+    for path in programs {
+        let content = fs::read(path).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        layer = add_program(layer, &format!("bin/{name}"), &content);
+        let output = Command::new("ldd").arg(path).output().unwrap();
         for word in String::from_utf8(output.stdout).unwrap().split_whitespace() {
             if word.starts_with('/') {
                 libraries.insert(word.to_owned());
@@ -331,7 +348,7 @@ fn build_tools_layer() -> Vec<u8> {
         let content = fs::read(&library).unwrap();
         layer = add_program(layer, library.trim_start_matches('/'), &content);
     }
-    layer.finish()
+    layer
 }
 
 fn add_program(layer: Layer, path: &str, content: &[u8]) -> Layer {

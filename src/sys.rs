@@ -6,6 +6,7 @@ use std::ffi::{CStr, CString, c_int};
 use std::fs::File;
 use std::io::{self, Read};
 use std::mem::MaybeUninit;
+use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
@@ -183,6 +184,64 @@ pub(crate) fn set_read_only(mount: BorrowedFd<'_>) -> io::Result<()> {
         )
     };
     check(result).map(drop)
+}
+
+/// Turns a descriptor of `/dev/net/tun` into the other side of a new interface
+/// that carries bare IP packets.
+pub(crate) fn create_tun(device: &OwnedFd, name: &str) -> io::Result<()> {
+    // SAFETY: all fields are integers or pointers, for which zero is valid.
+    let mut request: libc::ifreq = unsafe { MaybeUninit::zeroed().assume_init() };
+    // The last byte stays zero.
+    if name.len() >= request.ifr_name.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for (target, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *target = byte as libc::c_char;
+    }
+    request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
+    // SAFETY: the kernel reads and writes no more than an `ifreq`, and this
+    // request uses none of its pointers.
+    let result = unsafe {
+        libc::ioctl(
+            device.as_raw_fd(),
+            libc::TUNSETIFF as libc::Ioctl,
+            &raw mut request,
+        )
+    };
+    check(result.into()).map(drop)
+}
+
+/// Address and mask of the networks that only this host itself can reach.
+pub(crate) fn loopback_networks() -> io::Result<Vec<(Ipv4Addr, Ipv4Addr)>> {
+    let mut list = ptr::null_mut();
+    // SAFETY: on success `list` is a linked list that is ours until freed.
+    check(unsafe { libc::getifaddrs(&raw mut list) }.into())?;
+    let mut networks = Vec::new();
+    let mut next = list;
+    // SAFETY: every entry and the addresses it points to are valid until the
+    // list is freed, which happens after the last use. An address has the type
+    // that its family says.
+    unsafe {
+        while let Some(entry) = next.as_ref() {
+            next = entry.ifa_next;
+            if entry.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint == 0 {
+                continue;
+            }
+            let read = |address: *const libc::sockaddr| {
+                let family = address.as_ref()?.sa_family;
+                (family == libc::AF_INET as libc::sa_family_t).then(|| {
+                    let address = address.cast::<libc::sockaddr_in>().read_unaligned();
+                    Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr))
+                })
+            };
+            if let Some(address) = read(entry.ifa_addr) {
+                let mask = read(entry.ifa_netmask).unwrap_or(Ipv4Addr::BROADCAST);
+                networks.push((address, mask));
+            }
+        }
+        libc::freeifaddrs(list);
+    }
+    Ok(networks)
 }
 
 /// Undoes what the Rust runtime and the supervisor did to signals, because both

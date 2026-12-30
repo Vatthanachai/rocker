@@ -6,6 +6,7 @@ mod channel;
 mod files;
 mod init;
 mod mode;
+mod network;
 mod preflight;
 mod rootfs;
 mod supervisor;

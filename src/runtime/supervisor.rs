@@ -17,6 +17,7 @@ use rustix::process::{Signal, WaitId, WaitIdOptions};
 
 use super::cgroup::Cgroup;
 use super::channel::{self, Answer, StartFailure, SupervisorChannel};
+use super::network::Network;
 use super::terminal::{self, RawMode};
 use super::{Context, INIT_COMMAND, InitSpec, RuntimeError};
 use crate::Privilege;
@@ -149,18 +150,8 @@ impl Supervisor {
 
         // A failure to send means that init is gone, which the answer tells too.
         let _ = channel.send_spec(spec);
-        let streams = match channel.answer().context("prepare the container")? {
-            Answer::Ready(None) => streams,
-            Answer::Ready(Some(controller)) => {
-                // Known to the command from its very first moment.
-                if let Some(terminal) = &self.terminal {
-                    terminal::copy_size(terminal, &controller);
-                }
-                Streams::Terminal {
-                    controller,
-                    input: spec.stdin,
-                }
-            }
+        let mut files = match channel.answer().context("prepare the container")? {
+            Answer::Ready(files) => files.into_iter(),
             Answer::Failed(error) => {
                 return Err(RuntimeError::Start {
                     kind: error.kind,
@@ -174,9 +165,29 @@ impl Supervisor {
                 });
             }
         };
+        // Changing files needs no network. Otherwise its interface comes first.
+        let interface = files.next().filter(|_| spec.files.is_none());
+        let network = interface
+            .map(|interface| Network::start(interface, network_failed))
+            .transpose()
+            .context("start the network")?;
+        let streams = match files.next() {
+            None => streams,
+            Some(controller) => {
+                // Known to the command from its very first moment.
+                if let Some(terminal) = &self.terminal {
+                    terminal::copy_size(terminal, &controller);
+                }
+                Streams::Terminal {
+                    controller,
+                    input: spec.stdin,
+                }
+            }
+        };
         Ok(Prepared {
             supervisor: self,
             process,
+            network,
             channel,
             streams,
             changes_files: spec.files.is_some(),
@@ -228,6 +239,7 @@ impl Streams {
 pub struct Prepared<'a> {
     supervisor: &'a Supervisor,
     process: Process,
+    network: Option<Network>,
     channel: SupervisorChannel,
     streams: Streams,
     changes_files: bool,
@@ -297,6 +309,7 @@ impl<'a> Prepared<'a> {
         Ok(Running {
             supervisor: self.supervisor,
             process: self.process,
+            network: self.network,
             raw_mode,
             // A pipe is closed together with its reader, which tells the
             // container. Its terminal stays open, so it has to be told.
@@ -307,6 +320,12 @@ impl<'a> Prepared<'a> {
             report,
         })
     }
+}
+
+/// Said right away and not at the end, because the user may wait for something
+/// that will never come.
+fn network_failed(reason: &str) {
+    eprintln!("rocker: warning: the network of the container has stopped: {reason}");
 }
 
 fn check(answer: Answer) -> Result<(), RuntimeError> {
@@ -441,6 +460,8 @@ impl Drop for Process {
 pub struct Running<'a> {
     supervisor: &'a Supervisor,
     process: Process,
+    /// Works in the background until the container has ended.
+    network: Option<Network>,
     /// Set while the terminal of the user is in raw mode.
     raw_mode: Option<RawMode>,
     /// Controlling side of the terminal of the container.
@@ -571,6 +592,8 @@ impl Running<'_> {
     /// Fails if something could not be removed. The container is not running
     /// anymore even then, unless the kernel cannot end it.
     pub fn clean_up(mut self) -> Result<(), RuntimeError> {
-        self.process.clean_up()
+        let result = self.process.clean_up();
+        self.network = None;
+        result
     }
 }

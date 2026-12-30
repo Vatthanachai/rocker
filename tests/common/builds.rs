@@ -48,7 +48,6 @@ macro_rules! test_builds {
             a_killed_build_leaves_nothing_behind,
             the_base_image_can_be_removed_during_a_build,
             triggers_of_the_base_image_are_refused,
-            commands_have_no_network_yet,
         }
     };
     ($mode:expr, $attribute:tt: $($name:ident,)*) => {$(
@@ -523,9 +522,12 @@ pub fn deleted_files_are_only_gone_in_the_new_image(rocker: &Rocker) {
     );
     rocker.build(&dockerfile).ok();
     let output = rocker.shell("ls /etc /d; ls /tmpfile || echo gone").ok();
-    assert_eq!(output, "/d:\nb\n\n/etc:\npasswd\ngone\n");
+    assert_eq!(
+        output,
+        "/d:\nb\n\n/etc:\nhosts\npasswd\nresolv.conf\ngone\n"
+    );
     let base = rocker.rocker(&["run", "--rm", &tools, "ls", "/etc"]);
-    assert_eq!(base.ok(), "group\npasswd\n");
+    assert_eq!(base.ok(), "group\nhosts\npasswd\nresolv.conf\n");
 }
 
 /// AC-007-14 and AC-007-15
@@ -768,17 +770,4 @@ pub fn triggers_of_the_base_image_are_refused(rocker: &Rocker) {
     let message = failed(rocker.build(&format!("FROM {image}")));
     assert!(message.contains("Dockerfile:1: "), "{message}");
     assert!(message.contains("ONBUILD"), "{message}");
-}
-
-/// REQ-011 waits for a decision. The network of the host is no substitute.
-pub fn commands_have_no_network_yet(rocker: &Rocker) {
-    let tools = rocker.tools();
-    let output = rocker.build(&format!(
-        "FROM {tools}\nRUN head -n 9 /proc/net/dev; readlink /proc/self/ns/net"
-    ));
-    let output = output.ok();
-    let host = fs::read_link("/proc/self/ns/net").unwrap();
-    assert!(!output.contains(host.to_str().unwrap()), "{output}");
-    let interfaces = output.lines().filter(|line| line.contains(": "));
-    assert_eq!(interfaces.count(), 1, "{output}");
 }
